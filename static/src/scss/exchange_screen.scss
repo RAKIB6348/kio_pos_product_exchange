@@ -1,0 +1,227 @@
+.exchange-details-popup {
+    width: 820px;
+    max-width: 90vw;
+    margin: 0 16px;
+    flex: 0 0 auto;
+
+    .modal-header {
+        .popup-close {
+            margin-left: auto;
+        }
+    }
+
+    .exchange-details-body {
+        max-height: 60vh;
+        overflow-y: auto;
+    }
+
+    .exchange-meta-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 4px 0;
+
+        .exchange-meta-label {
+            color: #6c757d;
+            font-size: 0.85rem;
+        }
+
+        .exchange-meta-value {
+            font-weight: 600;
+        }
+    }
+
+    .exchange-type-section {
+        border-top: 1px solid #dee2e6;
+        margin-top: 8px;
+        padding-top: 10px;
+        text-align: left;
+    }
+
+    .exchange-type-title {
+        margin-bottom: 6px;
+    }
+
+    .exchange-type-options {
+        display: flex;
+        align-items: center;
+        gap: 24px;
+    }
+
+    .exchange-type-option {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin: 0;
+        cursor: pointer;
+
+        input {
+            margin: 0;
+            cursor: pointer;
+        }
+    }
+
+    .exchange-products-title {
+        margin-top: 8px;
+        padding: 10px 0 4px;
+    }
+
+    .exchange-product-list {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+
+        .exchange-product-header {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 4px 6px;
+            color: #6c757d;
+            font-size: 0.85rem;
+            font-weight: 600;
+
+            .exchange-col-product {
+                padding-left: 28px;
+            }
+        }
+
+        .exchange-product-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 8px 6px;
+            cursor: pointer;
+            border: 1px solid #e9ecef;
+            border-radius: 3px;
+
+            &:hover {
+                background: #f8f9fa;
+            }
+
+            &.selected {
+                background: #e7f3ff;
+                border-color: #017e84;
+            }
+
+            &.ineligible {
+                opacity: 0.45;
+                pointer-events: none;
+            }
+
+            .fa {
+                flex: 0 0 20px;
+                color: #017e84;
+            }
+
+            .exchange-col-product {
+                flex: 1 1 auto;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
+            .exchange-col-barcode {
+                flex: 0 0 140px;
+                text-align: left;
+                color: #6c757d;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
+            .exchange-col-purchased-qty {
+                flex: 0 0 120px;
+                text-align: right;
+                color: #6c757d;
+            }
+
+            .exchange-col-exchange-qty {
+                display: flex;
+                flex: 0 0 120px;
+                justify-content: flex-end;
+
+                .exchange-qty-input {
+                    width: 90px;
+                    text-align: right;
+                }
+            }
+        }
+
+        .exchange-product-header {
+            .exchange-col-product {
+                flex: 1 1 auto;
+            }
+
+            .exchange-col-barcode {
+                flex: 0 0 140px;
+                text-align: left;
+            }
+
+            .exchange-col-purchased-qty {
+                flex: 0 0 120px;
+                text-align: right;
+            }
+
+            .exchange-col-exchange-qty {
+                flex: 0 0 120px;
+                text-align: right;
+            }
+        }
+    }
+
+    .exchange-selection-summary {
+        display: flex;
+        justify-content: space-between;
+        gap: 16px;
+        margin-top: 8px;
+        padding: 8px;
+        border-top: 1px solid #dee2e6;
+        text-align: left;
+    }
+
+    .exchange-confirmation-note {
+        display: flex;
+        align-items: center;
+        padding: 8px 12px;
+        background: #e7f3ff;
+        border: 1px solid #017e84;
+        border-radius: 3px;
+        color: #017e84;
+    }
+
+    .modal-footer {
+        .button.disabled {
+            pointer-events: none;
+            opacity: 0.5;
+        }
+    }
+}
+
+.pos .modal-dialog .popup.exchange-details-popup {
+    width: 1000px;
+    max-width: calc(100vw - 32px);
+    margin-right: auto;
+    margin-left: auto;
+}
+
+.exchange-replacement-banner {
+    background: #017e84;
+    flex-shrink: 0;
+}
+
+.exchange-replacement-banner--done {
+    background: #28a745;
+}
+
+.exchange-button {
+    background-color: #6439B5 !important;
+    border-color: #6439B5 !important;
+    color: #fff !important;
+
+    &:hover,
+    &:focus {
+        background-color: #6439B5 !important;
+        border-color: #6439B5 !important;
+        color: #fff !important;
+    }
+}

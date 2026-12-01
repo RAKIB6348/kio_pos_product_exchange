@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 
+from decimal import Decimal, InvalidOperation
+
 from odoo import api, fields, models, _
 from odoo.exceptions import ValidationError
-
 
 class PosCashDenomination(models.Model):
     _name = "pos.cash.denomination"
@@ -35,6 +36,9 @@ class PosCashDenomination(models.Model):
     total_amount = fields.Monetary(
         string="Total Amount", readonly=True, currency_field="currency_id"
     )
+    poisha_amount = fields.Monetary(
+        string="Poisha", default=0.0, readonly=True, currency_field="currency_id", digits=(16, 2)
+    )
     currency_id = fields.Many2one(
         "res.currency", string="Currency", related="pos_session_id.currency_id", store=True, readonly=True
     )
@@ -60,6 +64,21 @@ class PosCashDenomination(models.Model):
                 )
                 if session.currency_id.compare_amounts(record.total_amount, cash_amount) > 0:
                     raise ValidationError(_("Total cash denomination amount cannot exceed the cash amount."))
+
+    @api.constrains("poisha_amount")
+    def _check_poisha_amount(self):
+        for record in self:
+            try:
+                amount = Decimal(str(record.poisha_amount or 0))
+            except (InvalidOperation, TypeError, ValueError):
+                raise ValidationError(_("Poisha must be a valid amount from 0.00 to 0.99."))
+            if (
+                not amount.is_finite()
+                or amount < 0
+                or amount > Decimal("0.99")
+                or amount != amount.quantize(Decimal("0.01"))
+            ):
+                raise ValidationError(_("Poisha must be from 0.00 to 0.99 with at most two decimal places."))
 
     def init(self):
         # Historical placeholder references may repeat; real references must not.

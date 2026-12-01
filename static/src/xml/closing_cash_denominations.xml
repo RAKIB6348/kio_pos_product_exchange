@@ -45,6 +45,19 @@
                         </tbody>
                         <tfoot>
                             <tr>
+                                <td>Poisha</td>
+                                <td>
+                                    <input type="text"
+                                           inputmode="decimal"
+                                           maxlength="4"
+                                           pattern="[0-9]{0,1}(\.[0-9]{0,2})?"
+                                           class="form-control cash-denomination-quantity"
+                                           t-att-value="state.poishaAmount"
+                                           t-on-input="(event) => this.setPoishaAmount(event)"/>
+                                </td>
+                                <td t-esc="state.poishaAmount || '0.00'"/>
+                            </tr>
+                            <tr>
                                 <td>Total</td>
                                 <td>
                                     <div class="cash-denomination-total d-flex align-items-center justify-content-end gap-2">

@@ -9,8 +9,16 @@ import { serializeDateTime } from "@web/core/l10n/dates";
 const CASH_DENOMINATIONS = [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1];
 
 patch(ClosePosPopup.prototype, {
+    setup() {
+        super.setup(...arguments);
+        this.savedCashDenominationId = false;
+        this.cashDenominationInputDirty = false;
+        this.loadCashDenominationData();
+    },
+
     getInitialState() {
         const state = super.getInitialState(...arguments);
+        state.poishaAmount = "0.00";
         state.cashDenominations = CASH_DENOMINATIONS.map((value) => ({
             value,
             quantity: "",
@@ -55,6 +63,7 @@ patch(ClosePosPopup.prototype, {
             return;
         }
 
+        this.cashDenominationInputDirty = true;
         event.target.value = newQuantity;
         this.updateCashCountedFromDenominations();
     },
@@ -71,15 +80,83 @@ patch(ClosePosPopup.prototype, {
     },
 
     getDenominationTotalAmount() {
-        return this.state.cashDenominations.reduce(
-            (total, denomination) => total + this.getDenominationAmount(denomination),
+        const notesInPoisha = this.state.cashDenominations.reduce(
+            (total, denomination) => total + this.getDenominationAmount(denomination) * 100,
             0
         );
+        const poisha = Math.round((Number(this.state.poishaAmount) || 0) * 100);
+        return (notesInPoisha + poisha) / 100;
+    },
+
+    async setPoishaAmount(event) {
+        const previousAmount = this.state.poishaAmount;
+        const inputValue = event.target.value;
+        if (inputValue !== "" && !/^\d{0,1}(?:\.\d{0,2})?$/.test(inputValue)) {
+            event.target.value = previousAmount;
+            return;
+        }
+        const value = inputValue === "" || inputValue === "." ? 0 : Number(inputValue);
+        if (!Number.isFinite(value) || value < 0 || value > 0.99) {
+            event.target.value = previousAmount;
+            await this.popup.add(ErrorPopup, {
+                title: _t("Warning"),
+                body: _t("Poisha must be from 0.00 to 0.99 with at most two decimal places."),
+            });
+            return;
+        }
+        this.state.poishaAmount = inputValue;
+        if (this.isDenominationTotalExceeded()) {
+            this.state.poishaAmount = previousAmount;
+            event.target.value = previousAmount;
+            await this.popup.add(ErrorPopup, {
+                title: _t("Warning"),
+                body: _t(
+                    "Total cash denomination amount cannot exceed the cash amount."
+                ),
+            });
+            return;
+        }
+        this.cashDenominationInputDirty = true;
+        this.updateCashCountedFromDenominations();
+    },
+
+    async loadCashDenominationData() {
+        if (!this.pos.config.show_cash_denominations) {
+            return;
+        }
+        try {
+            const data = await this.orm.call(
+                "pos.session",
+                "get_cash_denomination_data",
+                [[this.pos.pos_session.id]]
+            );
+            if (this.cashDenominationInputDirty) {
+                return;
+            }
+            this.savedCashDenominationId = data.id || false;
+            this.state.poishaAmount = Number(data.poisha_amount || 0).toFixed(2);
+            for (const saved of data.denominations || []) {
+                const denomination = this.state.cashDenominations.find(
+                    (item) => item.value === Number(saved.value)
+                );
+                if (denomination) {
+                    denomination.quantity = Number(saved.quantity) || "";
+                }
+            }
+            if (data.id) {
+                this.updateCashCountedFromDenominations();
+            }
+        } catch (error) {
+            console.warn("Unable to load saved cash denomination details", error);
+        }
     },
 
     hasValidCashDenomination() {
-        return this.state.cashDenominations.some(
-            (denomination) => Number(denomination.quantity) > 0
+        return (
+            Number(this.state.poishaAmount) > 0 ||
+            this.state.cashDenominations.some(
+                (denomination) => Number(denomination.quantity) > 0
+            )
         );
     },
 
@@ -125,7 +202,8 @@ patch(ClosePosPopup.prototype, {
             (d) => (d.quantity || 0) > 0
         );
 
-        if (!denominations.length) {
+        const poishaAmount = Number(this.state.poishaAmount) || 0;
+        if (!denominations.length && !poishaAmount && !this.savedCashDenominationId) {
             return;
         }
 
@@ -146,15 +224,20 @@ patch(ClosePosPopup.prototype, {
             }];
         });
 
-        await this.orm.create("pos.cash.denomination", [{
-            pos_session_id: sessionId,
+        const values = {
             pos_config_id: this.pos.config.id,
             user_id: userId,
             closing_date: serializeDateTime(luxon.DateTime.now()),
             total_notes: totalNotes,
             total_amount: totalAmount,
+            poisha_amount: poishaAmount,
             line_ids: lineIds,
-        }]);
+        };
+        this.savedCashDenominationId = await this.orm.call(
+            "pos.session",
+            "save_cash_denomination_data",
+            [[sessionId], values]
+        );
     },
 
     async closeSession() {

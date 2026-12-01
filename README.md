@@ -96,16 +96,15 @@ The resulting records are available under:
 
 The module extends the POS session closing flow (`ClosePosPopup`) with cash denomination tracking and validation:
 
-- **1 BDT Cash Denomination**: Added the 1 BDT denomination note to the cash denomination table immediately following the 2 BDT note, supporting 1000, 500, 200, 100, 50, 20, 10, 5, 2, and 1 BDT.
+- **Cash Denominations**: The cash denomination table supports 1000, 500, 200, 100, 50, 20, 10, 5, 2, and 1 BDT notes.
+- **Poisha Input**: A Poisha field appears immediately before the Total row. It accepts 0.00 through 0.99 BDT with up to two decimal places, defaults to 0.00, contributes to total counted cash, and is saved with the session's denomination record. It is excluded from Total Notes.
 - **Cash Payment Amount Display**: A dedicated Cash payment row is positioned directly above City Bank and other payment methods in the payment overview table, displaying the current session's actual cash sales amount (`payment_amount`).
 - **Simplified Cash Label**: Branch-specific cash payment method names (e.g. `JOYDEVPUR Cash`, `BCDL-64 Cash`) are cleanly simplified to **"Cash"** for consistent presentation.
-- **Immediate Input Validation & Reversion**: Whenever a cashier modifies any denomination quantity, the combined total across all denomination inputs is validated in real time against the session's cash payment amount.
+- **Immediate Input Validation & Reversion**: Whenever a cashier modifies a note quantity or Poisha, the combined total is validated in real time against the session's cash payment amount.
 - **Validation Warning**: If an input causes the denomination total to exceed the cash payment amount, the excessive input is rejected, the input field instantly reverts to its previous valid quantity, and an error warning is displayed:
   > *"Total cash denomination amount cannot exceed the cash amount."*
 - **Allowed Thresholds**: Quantities yielding combined totals equal to or less than the cash payment amount are accepted.
-- **Rounding Rule**: Fractional cash amounts are handled using currency precision:
-  - Fractional values **below 0.50 round down** to the nearest integer.
-  - Fractional values of **0.50 or above round up** to the nearest integer.
+- **Decimal Cash Counting**: Poisha is added as an exact two-decimal amount; the module does not round cash counts.
 - **Session Closing Enforcement**: The module prevents closing the POS session if the cash denomination total exceeds the cash payment amount, validated both on the frontend and enforced by backend constraints.
 - **Accounting & Payment Integrity**: Existing journal entries, payment method configurations, accounting balances, and financial moves remain completely unaffected and unchanged.
 
@@ -124,7 +123,7 @@ and the line difference supplied by the POS frontend.
 ### `pos.cash.denomination`
 
 Stores the cash denomination reference (`CD/00001`), POS session, POS config,
-closing user, closing date, total notes count, and total counted amount.
+closing user, closing date, total notes count, Poisha amount, and total counted amount.
 
 ### `pos.cash.denomination.line`
 

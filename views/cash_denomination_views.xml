@@ -11,6 +11,7 @@
                 <field name="user_id"/>
                 <field name="closing_date"/>
                 <field name="total_notes" widget="monetary"/>
+                <field name="poisha_amount" widget="monetary" sum="Poisha Total"/>
                 <field name="total_amount" widget="monetary" sum="Total"/>
                 <field name="currency_id" column_invisible="1"/>
             </tree>
@@ -39,6 +40,7 @@
                         <group>
                             <field name="user_id" readonly="1"/>
                             <field name="closing_date" readonly="1"/>
+                            <field name="poisha_amount" widget="monetary" readonly="1"/>
                         </group>
                     </group>
                     <notebook>

@@ -1,15 +1,57 @@
 
+import logging
 from decimal import Decimal, InvalidOperation
 from email.utils import parseaddr
 
-from odoo import models, _
+from odoo import api, models, _
 from odoo.exceptions import UserError
 
+
+_logger = logging.getLogger(__name__)
 
 BRANCH_INVENTORY_USER_GROUP = "kio_branch_inventory.group_branch_inventory_user"
 CASH_DENOMINATION_REQUIRED_MESSAGE = _(
     "Please enter cash denomination details before closing the POS session."
 )
+
+# Human readable explanations for every reason a cash journal recovery can be
+# refused.  The keys are stable machine codes returned by the helpers below;
+# they are also used in log/report output, so they must never be reused for a
+# different meaning.
+CASH_JOURNAL_RECOVERY_REASONS = {
+    "already_valid": _("the session already has a valid cash journal"),
+    "recovered": _("the cash journal was recomputed from the POS configuration"),
+    "no_cash_control": _(
+        "the POS configuration does not require cash control"
+    ),
+    "no_cash_payment_method": _(
+        "no cash payment method is configured on this Point of Sale"
+    ),
+    "multiple_cash_payment_methods": _(
+        "multiple cash payment methods are configured on this Point of Sale, "
+        "so the cash register journal is ambiguous"
+    ),
+    "cash_journal_not_configured": _(
+        "the cash payment method has no journal configured"
+    ),
+    "journal_type_not_cash": _(
+        "the configured journal is not a cash journal"
+    ),
+    "company_mismatch": _(
+        "the cash journal belongs to a different company than this POS session"
+    ),
+    "payment_journal_mismatch": _(
+        "existing cash payments of this session were recorded in a different "
+        "cash journal"
+    ),
+    "multiple_payment_journals": _(
+        "existing cash payments of this session span multiple cash journals"
+    ),
+    "recompute_mismatch": _(
+        "the cash journal could not be recomputed safely from the POS "
+        "configuration"
+    ),
+}
 
 
 class PosSession(models.Model):
@@ -21,6 +63,240 @@ class PosSession(models.Model):
         # existing record cannot reappear after a reload or server restart.
         self.env["pos.order"]._ensure_exchange_adjustment_product()
         return super().load_pos_data()
+
+    # ------------------------------------------------------------------
+    # Cash journal consistency (fix for "There is no cash register in
+    # this session" on sessions whose stored cash_journal_id is stale)
+    # ------------------------------------------------------------------
+    @api.depends(
+        "config_id",
+        "payment_method_ids",
+        # The core depends above do not reliably retrigger the stored
+        # compute when the configuration itself changes after the session
+        # was created: payment_method_ids is a related m2m, and the cash
+        # journal / cash-count flag live behind it.  Spelling out the full
+        # paths makes payment-method link changes, journal changes on a
+        # payment method, and journal type changes recompute the journal
+        # of existing (open) sessions as well as new ones.
+        "config_id.payment_method_ids",
+        "config_id.payment_method_ids.journal_id",
+        "config_id.payment_method_ids.journal_id.type",
+        "config_id.payment_method_ids.is_cash_count",
+    )
+    def _compute_cash_journal(self):
+        # Remember the stored journals before the core compute overwrites
+        # them.  The cache may already have been invalidated by the
+        # recompute trigger, so read the authoritative stored values for
+        # rows that already exist in the database (read-only SELECT; new
+        # records simply have no row yet and keep the cached value).
+        stored_before = {}
+        existing_ids = [session.id for session in self if isinstance(session.id, int)]
+        if existing_ids:
+            self.env.cr.execute(
+                "SELECT id, cash_journal_id FROM pos_session WHERE id IN %s",
+                [tuple(existing_ids)],
+            )
+            stored_before = {row[0]: row[1] for row in self.env.cr.fetchall()}
+        for session in self:
+            if session.id not in stored_before and isinstance(session.id, int):
+                stored_before[session.id] = (
+                    session.cash_journal_id.id if session.cash_journal_id else False
+                )
+
+        # Original Odoo logic: journal of the first cash-count payment
+        # method of the session configuration.
+        super()._compute_cash_journal()
+
+        for session in self:
+            # Never rewrite history: a closed session keeps the journal it
+            # was closed with, whatever the configuration does later.
+            if session.state == "closed" and stored_before.get(session.id):
+                session.cash_journal_id = stored_before[session.id]
+                continue
+            payment_journals = session._get_cash_payment_journals()
+            if not payment_journals or session.cash_journal_id in payment_journals:
+                continue
+            # The configuration now points to a different journal than the
+            # one existing cash payments were recorded in.  Reassigning the
+            # register silently would post the closing difference (and the
+            # cash statement) to the wrong journal, so keep the journal
+            # the payments actually used when it is unambiguous; otherwise
+            # keep the stored value and let the closing guard refuse with
+            # a clear configuration error.
+            if len(payment_journals) == 1:
+                session.cash_journal_id = payment_journals[0]
+            else:
+                session.cash_journal_id = stored_before.get(session.id) or False
+
+    def _get_cash_payment_journals(self):
+        """Journals of the cash-count payment methods used by this session.
+
+        Only cash payments of non-draft/non-cancelled orders count, i.e.
+        the same orders Odoo closes the session with
+        (``_get_closed_orders``).
+        """
+        self.ensure_one()
+        journals = self.env["account.journal"]
+        payments = self._get_closed_orders().mapped("payment_ids").filtered(
+            lambda payment: payment.payment_method_id.is_cash_count
+        )
+        for payment_method in payments.mapped("payment_method_id"):
+            if payment_method.journal_id:
+                journals |= payment_method.journal_id
+        return journals
+
+    def _validate_cash_journal_record(self, journal):
+        """Return '' if *journal* is a safe register for this session.
+
+        Otherwise return a stable reason code (see
+        ``CASH_JOURNAL_RECOVERY_REASONS``).
+        """
+        self.ensure_one()
+        if not journal:
+            return "cash_journal_not_configured"
+        if journal.type != "cash":
+            return "journal_type_not_cash"
+        if journal.company_id and self.company_id and journal.company_id != self.company_id:
+            return "company_mismatch"
+        payment_journals = self._get_cash_payment_journals()
+        if payment_journals and journal not in payment_journals:
+            return "payment_journal_mismatch"
+        return ""
+
+    def _get_cash_journal_recovery_candidate(self):
+        """Return ``(journal, reason)`` for a safe recomputation.
+
+        The candidate is only returned when it is *unambiguous*: exactly
+        one cash-count payment method, a cash-type journal in the session
+        company, and existing cash payments (if any) recorded in that same
+        journal.  In every other case the journal recordset is empty and
+        *reason* explains why recovery must be refused.
+        """
+        self.ensure_one()
+        empty_journal = self.env["account.journal"]
+        if not self.config_id.cash_control:
+            return empty_journal, "no_cash_control"
+        cash_payment_methods = self.payment_method_ids.filtered("is_cash_count")
+        if not cash_payment_methods:
+            return empty_journal, "no_cash_payment_method"
+        if len(cash_payment_methods) > 1:
+            return empty_journal, "multiple_cash_payment_methods"
+        payment_method = cash_payment_methods[0]
+        journal = payment_method.journal_id
+        if not journal:
+            return empty_journal, "cash_journal_not_configured"
+        if payment_method.company_id and self.company_id and payment_method.company_id != self.company_id:
+            return empty_journal, "company_mismatch"
+        payment_journals = self._get_cash_payment_journals()
+        if len(payment_journals) > 1:
+            return empty_journal, "multiple_payment_journals"
+        reason = self._validate_cash_journal_record(journal)
+        if reason:
+            return empty_journal, reason
+        return journal, ""
+
+    def _recover_cash_journal(self):
+        """Recompute a missing/stale cash journal through the ORM compute.
+
+        Returns ``(success, reason_code)``.  The journal is never assigned
+        manually from a guessed record: the stored compute (core logic,
+        extended above) is invalidated and recomputed, then flushed, and
+        the result is checked against the validated candidate.  Sessions
+        whose configuration or payment history makes the recovery unsafe
+        are left untouched.
+        """
+        self.ensure_one()
+        if self.cash_journal_id:
+            reason = self._validate_cash_journal_record(self.cash_journal_id)
+            if not reason:
+                return True, "already_valid"
+            # A present but invalid journal (e.g. payments recorded in a
+            # different journal) may still be recoverable when the live
+            # configuration unambiguously points to the journal actually
+            # used by the payments; fall through to the candidate check.
+        journal, reason = self._get_cash_journal_recovery_candidate()
+        if not journal:
+            return False, reason
+        self.invalidate_recordset(["cash_journal_id"])
+        self._compute_cash_journal()
+        self.flush_recordset(["cash_journal_id"])
+        if self.cash_journal_id != journal:
+            return False, "recompute_mismatch"
+        return True, "recovered"
+
+    @api.model
+    def _recover_missing_cash_journals(self):
+        """Recover missing cash journals on non-closed sessions.
+
+        Controlled, idempotent recovery used by the 17.0.1.1.0 migration
+        and available to administrators.  Historical closed sessions,
+        POS orders, payments, journal entries and cash denomination
+        records are never modified: only the stored computed
+        ``cash_journal_id`` of open sessions is recomputed, and only
+        when ``_get_cash_journal_recovery_candidate`` finds a single
+        unambiguous candidate consistent with the payment history.
+
+        Returns a report dict with ``recovered`` session ids and
+        ``skipped`` ``(session_id, session_name, reason_code)`` tuples,
+        and logs both lists.
+        """
+        recovered = []
+        skipped = []
+        sessions = self.search(
+            [("state", "!=", "closed"), ("cash_journal_id", "=", False)]
+        )
+        for session in sessions:
+            success, reason = session._recover_cash_journal()
+            if success:
+                recovered.append(session.id)
+                _logger.info(
+                    "Recovered cash journal %s for POS session %s (%s)",
+                    session.cash_journal_id.display_name,
+                    session.name,
+                    reason,
+                )
+            else:
+                skipped.append((session.id, session.name, reason))
+                _logger.warning(
+                    "Skipped cash journal recovery for POS session %s: %s",
+                    session.name,
+                    CASH_JOURNAL_RECOVERY_REASONS.get(reason, reason),
+                )
+        _logger.info(
+            "Cash journal recovery finished: %s recovered, %s skipped",
+            len(recovered),
+            len(skipped),
+        )
+        return {"recovered": recovered, "skipped": skipped}
+
+    def post_closing_cash_details(self, counted_cash):
+        """Self-heal a stale/missing cash journal before core validation.
+
+        Core raises "There is no cash register in this session" when the
+        *stored* ``cash_journal_id`` is empty while the live POS
+        configuration requires cash control.  Recompute it safely (see
+        ``_recover_cash_journal``); when no valid journal can be derived,
+        refuse with a clear configuration error instead of the generic
+        core message.  Configurations without cash control keep the exact
+        standard Odoo behaviour, and every other standard validation
+        (draft orders, denomination checks, accounting) still runs in
+        ``super()`` — nothing is force-closed or bypassed here.
+        """
+        self.ensure_one()
+        if self.config_id.cash_control:
+            recovered, reason = self._recover_cash_journal()
+            if not recovered:
+                raise UserError(_(
+                    "Cannot close POS session %(session)s: %(reason)s. "
+                    "Please fix the payment method configuration of this "
+                    "Point of Sale (a cash payment method linked to a cash "
+                    "journal of this company) and try again. The session "
+                    "was not closed and no accounting entry was posted."
+                ) % {
+                    "session": self.name,
+                    "reason": CASH_JOURNAL_RECOVERY_REASONS.get(reason, reason),
+                })
+        return super().post_closing_cash_details(counted_cash)
 
     def _get_cash_denomination_requirement(self):
         """Return the denomination requirement from the session closing data.

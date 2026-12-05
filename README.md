@@ -55,7 +55,9 @@ This is not yet a complete production-grade exchange implementation.
 - The replacement is inferred from the next positive product line; there is no
   dedicated replacement screen or quantity workflow.
 - Exchange records are created only after the exchange POS order is validated.
-- There are no automated module tests.
+- Automated tests cover the exchange-adjustment visibility and the POS
+  session cash-journal recovery (see the 17.0.1.1.0 section below);
+  full frontend exchange-flow coverage is still limited.
 
 Use the feature only after confirming that its refund, stock, accounting, and
 multi-company behavior matches the business process.
@@ -205,6 +207,118 @@ kio_pos_product_exchange/
 - Access is currently granted to the Point of Sale user group for reading and
   creating exchange records; users cannot edit or delete them through access
   rights.
+
+## POS Session Cash Journal Recovery (17.0.1.1.0)
+
+### Root cause
+
+`pos.session.cash_journal_id` is a **stored** computed field (journal of
+the first cash-count payment method of the POS configuration), while
+`pos.config.cash_control` is computed live.  A session created before a
+cash payment method was linked to its configuration therefore keeps
+`cash_journal_id = NULL` forever.  When the configuration later gains a
+cash method, the live config reports cash control, the frontend calls
+`post_closing_cash_details()`, and core raises
+*"There is no cash register in this session"* because the stored journal
+on that pre-existing session row was never recomputed — even though the
+counted cash (including denomination notes + Poisha) is correct.  Cash
+denomination/Poisha calculations were never the cause, and no accounting
+entry is posted when the error occurs.
+
+### Permanent solution (three layers, in `models/pos_session.py`)
+
+1. **Expanded compute dependencies.** `_compute_cash_journal()` is
+   overridden with `@api.depends` paths through
+   `config_id.payment_method_ids(.journal_id[.type]|.is_cash_count)` in
+   addition to the core paths, so linking/unlinking payment methods or
+   changing their journal recomputes the journal of existing sessions.
+   The original core logic is kept via `super()`; a safety guard then
+   (a) never rewrites the journal of a **closed** session, and
+   (b) never silently reassigns the register away from the journal the
+   session's existing cash payments were recorded in.
+2. **Closing self-heal.** `post_closing_cash_details()` first checks, when
+   the configuration requires cash control, whether the session has a
+   valid cash journal.  A missing/stale journal is recomputed through
+   the ORM compute (`_recover_cash_journal`) after validating that there
+   is exactly one cash-count payment method, its journal is a cash
+   journal of the session company, and existing cash payments belong to
+   that journal.  On success the standard Odoo closing workflow
+   continues unchanged; on failure a clear configuration `UserError` is
+   raised (nothing is force-closed and no accounting is bypassed).
+   Configurations without cash control keep exact core behaviour.
+3. **Idempotent batch recovery + migration.** `pos.session.
+   _recover_missing_cash_journals()` (and
+   `migrations/17.0.1.1.0/post-migrate.py`, run on upgrade) recomputes
+   missing journals on **non-closed** sessions only, under the same
+   unambiguous-candidate rules, and logs/reports recovered and skipped
+   sessions with reason codes.  Running it repeatedly changes nothing.
+
+Core payment-method safety is preserved and still relied upon: Odoo
+forbids editing a payment method (e.g. its journal) or the config's
+payment-method list while a session is open; this module adds no new
+restrictions for configurations without cash methods.  Cash
+denominations, Poisha, exchange/refund, cash deposit/in-out and all
+accounting entry generation are unchanged; the recovery only recomputes
+the stored computed `cash_journal_id` through the ORM — no direct SQL
+updates, no hardcoded record IDs, no order/payment/journal-entry changes.
+
+### Modified files (17.0.1.1.0)
+
+- `models/pos_session.py` — compute override, recovery helpers,
+  `post_closing_cash_details` guard, `_recover_missing_cash_journals()`.
+- `migrations/17.0.1.1.0/post-migrate.py` — upgrade-time recovery.
+- `tests/test_pos_session_cash_journal.py` — automated tests (new).
+- `tests/__init__.py`, `__manifest__.py` (version `17.0.1.1.0`), this README.
+
+### Installation / upgrade
+
+```bash
+odoo-bin -d <database> -u kio_pos_product_exchange
+```
+
+On upgrade from `17.0.1.0.0` the post-migration runs
+`_recover_missing_cash_journals()`: check the server log for
+`Recovered cash journal …` / `Skipped cash journal recovery …` lines
+after upgrading.  Fresh installs at `17.0.1.1.0` do not run migrations;
+new sessions are handled by the expanded compute + closing guard.
+Administrators can also run the recovery manually (Odoo shell):
+`env["pos.session"]._recover_missing_cash_journals()`.
+
+### Rollback considerations
+
+Reverting the code (git revert / redeploy `17.0.1.0.0`) does not undo
+recovered `cash_journal_id` values — they are correct core-computed
+values that standard closing would have produced anyway, and sessions
+closed with them stay validly closed.  No data migration needs reversing
+(there are no schema changes).  The only effect of a rollback is that
+*remaining* stale open sessions would again hit the original core error
+at closing; re-upgrading re-enables automatic recovery.
+
+### Automated tests (isolated test database)
+
+`tests/test_pos_session_cash_journal.py` (16 tests) plus the pre-existing
+adjustment-visibility test — **17/17 passing**
+(`--test-tags /kio_pos_product_exchange`, isolated DB, no production
+data touched).  Coverage includes: new session with cash method;
+missing/stale journal on an open session and its safe ORM recomputation
+(flushed); closing after recovery; no-cash-method configurations
+(standard core behaviour preserved); invalid journal type and
+cross-company journal refusal; multiple cash methods (ambiguous →
+refused); payments recorded in a different journal (recovery and
+compute reassignment blocked); payment-method change restrictions and
+dependency recomputation; denomination + Poisha; denomination exceeding
+cash refused; zero-difference closing; cash loss/profit accounting;
+closed sessions unchanged by config changes and by recovery runs;
+recovery idempotency across repeated runs; product-exchange and
+standard-refund regressions; branch-insulation (fail-closed record
+rules / requirement gating) and multi-company behaviour.  The reported
+scenario is reproduced exactly: orders 2,995.00 + 697.54, denomination
+3,692.00 + Poisha 0.54 = 3,692.54 counted, opening 0, journal initially
+missing → journal recovered, session closes, difference 0.00, sales
+move posted, no loss/gain entry, no order/payment lost or duplicated.
+The 17.0.1.1.0 post-migration was additionally verified end-to-end by
+downgrading the test module version to 17.0.1.0.0, creating a stale
+session and upgrading (`-u` recovered the session in the migration log).
 
 ## Author
 

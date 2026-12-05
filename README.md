@@ -320,6 +320,52 @@ The 17.0.1.1.0 post-migration was additionally verified end-to-end by
 downgrading the test module version to 17.0.1.0.0, creating a stale
 session and upgrading (`-u` recovered the session in the migration log).
 
+## Cross-Branch Search: Product List Refresh on Clear
+
+During POS product search, the cross-branch typeahead
+(`static/src/js/product_information.js`) loads products that have no
+stock in the current branch but stock in another authorised branch into
+the POS client database so the normal search box can find them.
+Previously, clearing the search (X button, Backspace, Delete, …) left
+those products visible in the normal grid until a manual browser
+reload, because `db.add_products()` registers them in every category
+list permanently and the zero-stock filter treats them as unmanaged.
+
+Fix (frontend only, `ProductsWidget` patch in
+`static/src/js/product_information.js`):
+
+- Products that enter the POS database through the typeahead are tracked
+  in `_crossBranchProductIds` (products already loaded normally are
+  never tracked).
+- A `productsToDisplay` getter filter hides tracked products **only
+  while the search word is empty**; during an active search they remain
+  visible exactly as before.  Products are never removed from the POS
+  database, so cart items, refunds and other workflows keep working.
+- Products additionally loaded through the standard **Search More**
+  flow are un-tracked (`loadProductFromDB` override) and therefore
+  qualify under the normal visibility rules again.
+- Late typeahead RPC responses arriving after the search was cleared
+  (or changed) no longer refresh the grid (`loadCrossBranchProducts`
+  only calls `updateProductList()` when its word is still current);
+  the loaded products stay hidden while the search is empty and
+  reappear when the same keyword is searched again (word cache +
+  retained DB products, no refetch needed).  A failed RPC removes the
+  word from the fetched cache so the same keyword can be retried.
+
+No backend, search-algorithm, badge, stock-calculation or
+sale-restriction behaviour changes.  Covered by QUnit tests in
+`static/tests/unit/cross_branch_search_visibility_tests.js`
+(run in a real headless-Chrome POS bundle via
+`point_of_sale.tests.test_js.WebSuite`): empty-search hiding,
+in-search visibility, only-newly-added tracking, late-response race,
+same-keyword repeat search, RPC-failure retry, and Search More
+un-tracking all pass.  The Python suite
+(`--test-tags /kio_pos_product_exchange`) still passes 17/17.
+Note: one pre-existing QUnit failure in the older
+`internal_product_visibility_tests.js` packaging-barcode test
+(`db.add_packagings is not a function` in its mock against this core
+build) is unrelated to this change.
+
 ## Author
 
 Md Rakib Hasan

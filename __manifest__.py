@@ -54,6 +54,7 @@ Key Features:
         ],
         'point_of_sale.assets_qunit_tests': [
             'kio_pos_product_exchange/static/tests/unit/internal_product_visibility_tests.js',
+            'kio_pos_product_exchange/static/tests/unit/cross_branch_search_visibility_tests.js',
         ],
     },
     'installable': True,

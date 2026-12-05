@@ -169,6 +169,13 @@ patch(ProductsWidget.prototype, {
     setup() {
         super.setup(...arguments);
         this._crossBranchFetched = new Set();
+        // Ids of products that only entered the POS database through the
+        // cross-branch typeahead below.  They are searchable while a
+        // search word is active, but must disappear from the normal
+        // (empty-search) grid again — without being removed from the POS
+        // database, where orders/refunds may still reference them.  See
+        // the productsToDisplay getter patched further down.
+        this._crossBranchProductIds = new Set();
         // Typeahead for products that are out of stock in this branch but
         // available in another authorised branch. The products are loaded into
         // the POS database (like "Search more" does) so the normal search box
@@ -176,8 +183,18 @@ patch(ProductsWidget.prototype, {
         useEffect(
             () => {
                 const word = this.searchWord;
+                if (!word) {
+                    // Search cleared (X button, Backspace, Delete, ...):
+                    // the productsToDisplay getter below now excludes the
+                    // temporary cross-branch products again.  Refreshing
+                    // the category makes the widget re-render right away
+                    // instead of waiting for the next interaction.
+                    if (this._crossBranchProductIds?.size) {
+                        this.updateProductList();
+                    }
+                    return;
+                }
                 if (
-                    word &&
                     word.length >= 2 &&
                     !this._crossBranchFetched.has(word)
                 ) {
@@ -189,24 +206,77 @@ patch(ProductsWidget.prototype, {
         );
     },
 
+    get productsToDisplay() {
+        const products = super.productsToDisplay;
+        // While searching, cross-branch products stay visible.  With an
+        // empty search word the normal grid is shown and temporarily
+        // loaded cross-branch products are hidden again — unless they
+        // were loaded independently through the normal flow (initial
+        // POS load or "Search more"), in which case they are not in
+        // _crossBranchProductIds anymore (see loadProductFromDB below)
+        // or never were (already in the POS database when fetched).
+        // Products are only hidden from this list; they are never
+        // removed from the POS database.
+        if (this.searchWord || !this._crossBranchProductIds?.size) {
+            return products;
+        }
+        return products.filter(
+            (product) => !this._crossBranchProductIds.has(product.id)
+        );
+    },
+
     async loadCrossBranchProducts(word) {
+        let products;
         try {
-            const products = await this.orm.call(
+            products = await this.orm.call(
                 "pos.session",
                 "get_cross_branch_pos_products",
                 [this.pos.pos_session.id, word]
             );
-            if (products && products.length) {
-                this.pos._loadProductProduct(products);
-                this.updateProductList();
-            }
         } catch (error) {
+            // Allow a later retry of the very same keyword.
+            this._crossBranchFetched.delete(word);
             console.warn("Cross-branch product search failed", error);
             this.notification?.add?.(
                 _t("Could not load products available in other branches."),
                 3000
             );
+            return;
         }
+        if (products && products.length) {
+            // Remember which products are new to the POS database because
+            // of this typeahead (db.add_products silently skips products
+            // that are already loaded, and those qualify under the normal
+            // visibility rules and must never be hidden).
+            for (const product of products) {
+                if (!this.pos.db.get_product_by_id(product.id)) {
+                    this._crossBranchProductIds.add(product.id);
+                }
+            }
+            this.pos._loadProductProduct(products);
+            // A response arriving after the search was cleared or changed
+            // must not resurrect the search view: only refresh the grid
+            // when this word is still the current search word.  The
+            // products just loaded stay hidden by the getter above while
+            // the search word is empty, and become visible again if the
+            // same word is searched again (no new RPC needed).
+            if (this.searchWord === word) {
+                this.updateProductList();
+            }
+        }
+    },
+
+    async loadProductFromDB() {
+        const productIds = await super.loadProductFromDB(...arguments);
+        // Products loaded through the standard "Search more" flow
+        // qualify under the normal visibility rules, even if the same
+        // product had first arrived through the cross-branch typeahead.
+        if (Array.isArray(productIds) && this._crossBranchProductIds?.size) {
+            for (const productId of productIds) {
+                this._crossBranchProductIds.delete(productId);
+            }
+        }
+        return productIds;
     },
 
     async onProductInfoClick(product) {

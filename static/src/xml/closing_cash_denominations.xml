@@ -77,6 +77,19 @@
                 </div>
             </section>
         </xpath>
+        <xpath expr="//main[hasclass('modal-body')]" position="inside">
+            <div t-if="hasCashShortageRestriction()"
+                 class="alert alert-danger mt-3 mb-0 text-start cash-shortage-alert"
+                 role="alert">
+                <div class="fw-bold">Insufficient Cash Amount</div>
+                <div>
+                    You cannot close this session because the counted cash is less than the expected cash. Please enter the correct cash amount.
+                </div>
+                <div class="mt-1 fw-semibold">
+                    Shortage Amount: <span t-esc="env.utils.formatCurrency(getCashShortageAmount())"/>
+                </div>
+            </div>
+        </xpath>
     </t>
 
 </templates>

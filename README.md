@@ -366,6 +366,21 @@ Note: one pre-existing QUnit failure in the older
 (`db.add_packagings is not a function` in its mock against this core
 build) is unrelated to this change.
 
+## POS Cash Shortage Restriction for Branch Users (17.0.1.2.0)
+
+Branch users (`kio_branch_inventory.group_branch_inventory_user`, excluding `kio_branch_inventory.group_branch_inventory_admin`, `point_of_sale.group_pos_manager`, and `base.group_system`) cannot close a POS session when the counted cash amount is less than the expected cash amount (even by 0.01):
+
+- **Frontend (`ClosePosPopup`)**:
+  - Disables the **Close Session** button while a cash shortage exists.
+  - Displays an **Insufficient Cash Amount** alert with the formatted shortage amount.
+  - Blocks closing through the **Payments Difference** confirmation popup and `closeSession()`.
+  - Automatically clears the restriction once counted cash (including Cash Denomination and Poisha inputs) meets or exceeds expected cash.
+- **Backend (`pos.session`)**:
+  - Enforces server-side validation using authoritative `cash_register_balance_end` and `currency.compare_amounts` in `post_closing_cash_details()`, `_cannot_close_session()`, `action_pos_session_closing_control()`, and `_validate_session()`.
+  - Prevents direct RPC or backend closing bypasses and leaves blocked sessions open and recoverable without creating cash loss journal entries.
+- **Preserved Behavior**:
+  - Excess cash, exact cash (including Poisha), Admin/POS Manager closing, and all unrelated POS/accounting/inventory features remain unchanged.
+
 ## Author
 
 Md Rakib Hasan

@@ -13,17 +13,78 @@ patch(ClosePosPopup.prototype, {
         super.setup(...arguments);
         this.savedCashDenominationId = false;
         this.cashDenominationInputDirty = false;
+        this._cashShortageStatusPromise = this.loadCashShortageRestrictionStatus();
         this.loadCashDenominationData();
     },
 
     getInitialState() {
         const state = super.getInitialState(...arguments);
+        state.isCashShortageRestricted = false;
         state.poishaAmount = "0.00";
         state.cashDenominations = CASH_DENOMINATIONS.map((value) => ({
             value,
             quantity: "",
         }));
         return state;
+    },
+
+    async loadCashShortageRestrictionStatus() {
+        try {
+            const result = await this.orm.call(
+                "pos.session",
+                "get_cash_shortage_restriction_status",
+                [[this.pos.pos_session.id]]
+            );
+            this.state.isCashShortageRestricted = Boolean(result?.restricted);
+        } catch (error) {
+            console.warn("Unable to load cash shortage restriction status", error);
+            this.state.isCashShortageRestricted = false;
+        }
+    },
+
+    getCashShortageAmount() {
+        if (!this.pos.config.cash_control || !this.props.default_cash_details) {
+            return 0;
+        }
+        const diff = this.getDifference(this.props.default_cash_details.id);
+        if (Number.isNaN(diff)) {
+            return 0;
+        }
+        const round = (val) =>
+            typeof this.env.utils?.roundCurrency === "function"
+                ? this.env.utils.roundCurrency(val)
+                : Number(Number(val || 0).toFixed(2));
+        const roundedDiff = round(diff);
+        const isZero =
+            typeof this.env.utils?.floatIsZero === "function"
+                ? this.env.utils.floatIsZero(roundedDiff)
+                : Math.abs(roundedDiff) < 0.005;
+        if (isZero || roundedDiff >= 0) {
+            return 0;
+        }
+        return round(Math.abs(roundedDiff));
+    },
+
+    hasCashShortageRestriction() {
+        return Boolean(this.state.isCashShortageRestricted) && this.getCashShortageAmount() > 0;
+    },
+
+    canConfirm() {
+        return super.canConfirm(...arguments) && !this.hasCashShortageRestriction();
+    },
+
+    async confirm() {
+        await this._cashShortageStatusPromise;
+        if (this.hasCashShortageRestriction()) {
+            await this.popup.add(ErrorPopup, {
+                title: _t("Insufficient Cash Amount"),
+                body: _t(
+                    "You cannot close this session because the counted cash is less than the expected cash. Please enter the correct cash amount."
+                ),
+            });
+            return;
+        }
+        return super.confirm(...arguments);
     },
 
     getMaxCashAmount() {
@@ -241,6 +302,17 @@ patch(ClosePosPopup.prototype, {
     },
 
     async closeSession() {
+        await this._cashShortageStatusPromise;
+        if (this.hasCashShortageRestriction()) {
+            await this.popup.add(ErrorPopup, {
+                title: _t("Insufficient Cash Amount"),
+                body: _t(
+                    "You cannot close this session because the counted cash is less than the expected cash. Please enter the correct cash amount."
+                ),
+            });
+            return;
+        }
+
         if (!this.pos.config.show_cash_denominations) {
             return super.closeSession(...arguments);
         }

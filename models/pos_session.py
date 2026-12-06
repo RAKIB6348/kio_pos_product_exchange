@@ -296,7 +296,10 @@ class PosSession(models.Model):
                     "session": self.name,
                     "reason": CASH_JOURNAL_RECOVERY_REASONS.get(reason, reason),
                 })
-        return super().post_closing_cash_details(counted_cash)
+        self._check_cash_shortage_restriction(counted_cash=counted_cash)
+        return super(
+            PosSession, self.with_context(pos_shortage_checked_in_post_cash=True)
+        ).post_closing_cash_details(counted_cash)
 
     def _get_cash_denomination_requirement(self):
         """Return the denomination requirement from the session closing data.
@@ -439,19 +442,85 @@ class PosSession(models.Model):
                     if session.currency_id.compare_amounts(denomination.total_amount, cash_amount) > 0:
                         raise UserError(_("Total cash denomination amount cannot exceed the cash amount."))
 
+    def _is_cash_shortage_restricted_user(self):
+        user = self.env.user
+        return bool(
+            user.has_group(BRANCH_INVENTORY_USER_GROUP)
+            and not user.has_group("point_of_sale.group_pos_manager")
+            and not user.has_group("base.group_system")
+            and not user.has_group("kio_branch_inventory.group_branch_inventory_admin")
+        )
+
+    def get_cash_shortage_restriction_status(self):
+        """Return whether the current user is subject to cash shortage blocking."""
+        self.ensure_one()
+        self.check_access_rights("read")
+        self.check_access_rule("read")
+        if not self.env.user.has_group("point_of_sale.group_pos_user"):
+            raise UserError(_("You do not have access to POS session closing."))
+        return {"restricted": self._is_cash_shortage_restricted_user()}
+
+    def _check_cash_shortage_restriction(self, counted_cash=None):
+        for session in self:
+            if not session.config_id.cash_control:
+                continue
+            if not session._is_cash_shortage_restricted_user():
+                continue
+            if not session.payment_method_ids.filtered("is_cash_count"):
+                continue
+            session.invalidate_recordset([
+                "cash_register_total_entry_encoding",
+                "cash_register_balance_end",
+                "cash_register_difference",
+            ])
+            expected_cash = session.cash_register_balance_end
+            actual_counted = (
+                session.cash_register_balance_end_real
+                if counted_cash is None
+                else counted_cash
+            )
+            currency = session.currency_id or session.company_id.currency_id
+            if currency.compare_amounts(actual_counted, expected_cash) < 0:
+                shortage = currency.round(expected_cash - actual_counted)
+                raise UserError(_(
+                    "Insufficient Cash Amount\n\n"
+                    "You cannot close this session because the counted cash "
+                    "is less than the expected cash. Please enter the correct "
+                    "cash amount.\n\n"
+                    "Expected Cash: %(expected).2f %(currency)s\n"
+                    "Counted Cash: %(counted).2f %(currency)s\n"
+                    "Shortage Amount: %(shortage).2f %(currency)s"
+                ) % {
+                    "expected": currency.round(expected_cash),
+                    "counted": currency.round(actual_counted),
+                    "shortage": shortage,
+                    "currency": currency.name or "",
+                })
+
     def _cannot_close_session(self, bank_payment_method_diffs=None):
         result = super()._cannot_close_session(bank_payment_method_diffs)
         if result:
             return result
         try:
             self._check_cash_denomination_requirement()
+            if not self.env.context.get("pos_shortage_checked_in_post_cash"):
+                self._check_cash_shortage_restriction()
         except UserError as error:
             return {"successful": False, "message": error.args[0], "redirect": False}
+
+    def action_pos_session_closing_control(self, balancing_account=False, amount_to_balance=0, bank_payment_method_diffs=None):
+        for session in self:
+            if not session.rescue:
+                session._check_cash_shortage_restriction()
+        return super().action_pos_session_closing_control(
+            balancing_account, amount_to_balance, bank_payment_method_diffs
+        )
 
     def _validate_session(self, balancing_account=False, amount_to_balance=0, bank_payment_method_diffs=None):
         # Keep this final server-side check for backend/RPC closing paths that
         # do not call close_session_from_ui().
         self._check_cash_denomination_requirement()
+        self._check_cash_shortage_restriction()
         return super()._validate_session(
             balancing_account, amount_to_balance, bank_payment_method_diffs
         )

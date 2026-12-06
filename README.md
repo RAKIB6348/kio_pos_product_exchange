@@ -381,10 +381,14 @@ Branch users (`kio_branch_inventory.group_branch_inventory_user`, excluding `kio
 - **Preserved Behavior**:
   - Excess cash, exact cash (including Poisha), Admin/POS Manager closing, and all unrelated POS/accounting/inventory features remain unchanged.
 
-## Cash Denomination Expected Cash Validation Fix (17.0.1.2.1)
+## Cash Denomination Expected Cash Validation Fix (17.0.1.2.1 - 17.0.1.2.2)
 
-- **Root Cause**: `getMaxCashAmount()` in `static/src/js/closing_cash_denominations.js` compared the cash denomination total against `props.default_cash_details.payment_amount` (session cash payments only) instead of `props.default_cash_details.amount` (Expected Cash, including opening balance and cash in/out moves).
-- **Fix**: Updated `getMaxCashAmount()` to use `props.default_cash_details?.amount` (with fallback to `payment_amount` and `0`), allowing cash denomination entry when Counted Cash is initially `0.00` and comparing against Expected Cash while preserving all cash shortage, excess cash, Poisha, and role-based validations.
+- **Root Cause**:
+  - Frontend: `getMaxCashAmount()` in `static/src/js/closing_cash_denominations.js` compared the cash denomination total against `props.default_cash_details.payment_amount` (session cash payments only) instead of `props.default_cash_details.amount` (Expected Cash).
+  - Backend: `pos.cash.denomination._check_total_amount_does_not_exceed_cash_amount()` and `pos.session._check_cash_denomination_requirement()` also compared `total_amount` against session cash order payments only (`orders.payment_ids`), excluding opening balance and cash in/out statement lines from Expected Cash (`cash_register_balance_end`).
+- **Fix**:
+  - Updated `getMaxCashAmount()` in `static/src/js/closing_cash_denominations.js` to use `props.default_cash_details?.amount` (with fallback to `payment_amount` and `0`).
+  - Added `pos.session._get_expected_cash_amount()` (invalidating cached cash register fields and returning `cash_register_balance_end`) and updated both backend denomination validations to compare against Expected Cash using `currency.compare_amounts()`, preserving all cash shortage, excess cash, Poisha, and role-based validations.
 
 ## Author
 

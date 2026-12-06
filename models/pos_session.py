@@ -422,6 +422,16 @@ class PosSession(models.Model):
             or denomination.line_ids.filtered(lambda line: line.note_qty > 0)
         )
 
+    def _get_expected_cash_amount(self):
+        """Return the session's expected cash amount using fresh cash balance fields."""
+        self.ensure_one()
+        self.invalidate_recordset([
+            "cash_register_total_entry_encoding",
+            "cash_register_balance_end",
+            "cash_register_difference",
+        ])
+        return self.cash_register_balance_end
+
     def _check_cash_denomination_requirement(self):
         for session in self:
             if (
@@ -433,13 +443,13 @@ class PosSession(models.Model):
                 [("pos_session_id", "=", session.id)], limit=1
             )
             if denomination:
-                orders = session._get_closed_orders()
-                cash_pms = session.payment_method_ids.filtered(lambda pm: pm.type == "cash")
+                cash_pms = session.payment_method_ids.filtered(
+                    lambda pm: pm.type == "cash" or pm.is_cash_count
+                )
                 if cash_pms:
-                    cash_amount = sum(
-                        orders.payment_ids.filtered(lambda p: p.payment_method_id == cash_pms[0]).mapped("amount")
-                    )
-                    if session.currency_id.compare_amounts(denomination.total_amount, cash_amount) > 0:
+                    expected_cash = session._get_expected_cash_amount()
+                    currency = session.currency_id or session.company_id.currency_id
+                    if currency.compare_amounts(denomination.total_amount, expected_cash) > 0:
                         raise UserError(_("Total cash denomination amount cannot exceed the cash amount."))
 
     def _is_cash_shortage_restricted_user(self):

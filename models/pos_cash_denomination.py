@@ -56,13 +56,13 @@ class PosCashDenomination(models.Model):
             session = record.pos_session_id
             if not session:
                 continue
-            orders = session._get_closed_orders()
-            cash_pms = session.payment_method_ids.filtered(lambda pm: pm.type == "cash")
+            cash_pms = session.payment_method_ids.filtered(
+                lambda pm: pm.type == "cash" or pm.is_cash_count
+            )
             if cash_pms:
-                cash_amount = sum(
-                    orders.payment_ids.filtered(lambda p: p.payment_method_id == cash_pms[0]).mapped("amount")
-                )
-                if session.currency_id.compare_amounts(record.total_amount, cash_amount) > 0:
+                expected_cash = session._get_expected_cash_amount()
+                currency = session.currency_id or session.company_id.currency_id
+                if currency.compare_amounts(record.total_amount, expected_cash) > 0:
                     raise ValidationError(_("Total cash denomination amount cannot exceed the cash amount."))
 
     @api.constrains("poisha_amount")

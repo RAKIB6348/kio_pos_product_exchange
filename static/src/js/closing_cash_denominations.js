@@ -88,7 +88,11 @@ patch(ClosePosPopup.prototype, {
     },
 
     getMaxCashAmount() {
-        return this.props.default_cash_details?.payment_amount ?? 0;
+        return (
+            this.props.default_cash_details?.amount ??
+            this.props.default_cash_details?.payment_amount ??
+            0
+        );
     },
 
     isDenominationTotalExceeded(total) {

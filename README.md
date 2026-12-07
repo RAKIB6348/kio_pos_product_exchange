@@ -60,6 +60,40 @@ calculation and requires no per-shop settings.
 See [the opening cash test report](POS_OPENING_CASH_CONTROL_TEST_REPORT.md) for
 the isolated test results and deployment verification limits.
 
+## Strict Closing Cash Validation (17.0.1.4.0)
+
+For an authenticated Branch User in
+`kio_branch_inventory.group_branch_inventory_user`, Counted Cash must match
+positive Expected Cash at the POS currency's precision. POS Manager,
+Branch Inventory Admin, and Settings membership leave the restriction in effect.
+The Odoo login determines the policy during POS employee switching. Non-Branch
+Users keep their existing cash difference authorization and accounting flows.
+
+The rule applies to every cash-controlled POS with no per-shop or warehouse
+setup. A zero-sales shift with 4,600.00 carried forward still requires 4,600.00
+counted. Counts of 4,500.00 or 4,700.00 block closing. For 4,672.51 expected,
+both 4,672.50 and 4,672.52 block, and 4,672.51 allows closing. A breakdown of
+4,672.00 in banknotes and 0.51 Poisha counts as 4,672.51. Where denomination
+evidence is required, its server-calculated sum must agree with Counted Cash.
+Zero expected and zero counted can close with an empty breakdown.
+
+The popup shows the expected, counted and difference figures while the count
+is being corrected. The server validates the count after order sync, using
+Odoo's theoretical cash formula for the authorized drawer. It validates the
+same amounts before closing changes state or posts accounting. The protected
+POS request saves denomination evidence and closes in one transaction.
+
+Pending business decisions cover positive counts against zero expected cash
+and negative Expected Cash. Those cases retain the previous authorization,
+shortage, and denomination-cap rules.
+
+To deploy after review, upgrade `kio_pos_product_exchange` in the intended
+database using the [module upgrade command below](#installation), restart the
+Odoo service, and reload POS assets. Isolated verification passed
+64 Odoo tests and the separate PostgreSQL contention test. See the
+[strict closing test report](POS_STRICT_CLOSING_CASH_VALIDATION_TEST_REPORT.md)
+for the isolated Python, QUnit, browser, and concurrent-closing results.
+
 ## Important limitations
 
 This is not yet a complete production-grade exchange implementation.
@@ -387,6 +421,9 @@ Note: one pre-existing QUnit failure in the older
 build) is unrelated to this change.
 
 ## POS Cash Shortage Restriction for Branch Users (17.0.1.2.0)
+
+This section describes the policy before the strict closing change in
+17.0.1.4.0.
 
 Branch users (`kio_branch_inventory.group_branch_inventory_user`, excluding `kio_branch_inventory.group_branch_inventory_admin`, `point_of_sale.group_pos_manager`, and `base.group_system`) cannot close a POS session when the counted cash amount is less than the expected cash amount (even by 0.01):
 

@@ -1,9 +1,10 @@
 import json
+from unittest.mock import patch
 
 from odoo import Command
 from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.tests import HttpCase, tagged
-from odoo.tests.common import new_test_user
+from odoo.tests.common import ChromeBrowser, new_test_user
 
 
 @tagged("post_install", "-at_install")
@@ -110,6 +111,9 @@ class TestOpeningCashControl(HttpCase):
         self.assertEqual(session.cash_register_balance_start, 4672.51)
         session.set_cashbox_pos(123, "Cashier handoff")
         self._assert_opened(session, 4672.51, "Cashier handoff")
+        self.assertEqual(session.get_closing_control_data()["default_cash_details"]["amount"], 4672.51)
+        self.assertTrue(session.close_session_with_cash(4672.51, "Handoff closing")["successful"])
+        self.assertFalse(session.sudo().statement_line_ids)
 
     def test_cashless_session_opens_normally(self):
         payment = self.env["pos.payment.method"].create({"name": "Opening Test Pay Later"})
@@ -225,6 +229,178 @@ class TestOpeningCashControl(HttpCase):
         self.assertNotIn("error", result, result)
         session.invalidate_recordset()
         self._assert_opened(session, 4672.51, "Authenticated note")
+
+    def test_authenticated_closing_rpc_rejects_forged_cash(self):
+        self._close_previous(4600)
+        session = self._new_session(self.overlapping)
+        session.set_cashbox_pos(0, "Opened")
+        self.authenticate(self.overlapping.login, self.overlapping.login)
+
+        def call(method, *args):
+            return self.url_open(
+                f"/web/dataset/call_kw/pos.session/{method}",
+                data=json.dumps({
+                    "jsonrpc": "2.0", "method": "call", "id": 1,
+                    "params": {
+                        "model": "pos.session", "method": method, "args": [[session.id], *args],
+                        "kwargs": {"context": {
+                            "expected_cash": 0,
+                            "pos_shortage_checked_in_post_cash": True,
+                            "_kio_closing_cash_operation": True,
+                        }},
+                    },
+                }),
+                headers={"Content-Type": "application/json"},
+            ).json()
+
+        result = call("close_session_with_cash", 0, "Forged close", [], {"total_amount": 0})
+        self.assertIn("Cash Balance Mismatch", result["error"]["data"]["message"])
+        result = call("write", {"state": "closed", "cash_register_balance_end_real": 4600})
+        self.assertEqual(result["error"]["data"]["name"], "odoo.exceptions.AccessError")
+        self.assertFalse(call("close_session_from_ui")["result"]["successful"])
+        session.invalidate_recordset()
+        self.assertEqual(session.state, "opened")
+        self.assertFalse(session.move_id or session.closing_notes)
+        self.assertTrue(call("close_session_with_cash", 4600, "Corrected")["result"]["successful"])
+        session.invalidate_recordset()
+        self.assertEqual(session.state, "closed")
+        self.assertEqual(session.closing_notes, "Corrected")
+
+    def _run_closing_browser(self, amount, denominations, poisha=None):
+        self.shop.show_cash_denominations = True
+        if amount:
+            self._close_previous(amount)
+        session = self._new_session(self.overlapping)
+        scenario = json.dumps({
+            "expected": f"{amount:,.2f}",
+            "denominations": denominations,
+            "poisha": poisha,
+            "zero": not amount,
+        })
+        handle_console = ChromeBrowser._handle_console
+
+        def capture(browser, type, args=None, **kwargs):
+            marker = args and args[0].get("value")
+            if isinstance(marker, str) and marker.startswith("strict_cash_capture_"):
+                browser.take_screenshot(prefix=f"{marker}_")
+            return handle_console(browser, type, args=args, **kwargs)
+
+        capture_hook = patch.object(ChromeBrowser, "_handle_console", capture)
+        self.addCleanup(capture_hook.stop)
+        capture_hook.start()
+        self.browser_js(
+            f"/pos/ui?config_id={self.shop.id}",
+            """
+            (async () => {
+                const scenario = __CLOSING_SCENARIO__;
+                async function waitFor(find, message) {
+                    for (let attempt = 0; attempt < 120; attempt++) {
+                        const result = find();
+                        if (result) {
+                            return result;
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 50));
+                    }
+                    throw new Error(message);
+                }
+                function input(node, value) {
+                    node.value = String(value);
+                    node.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                async function capture(stage) {
+                    await waitFor(() => !document.querySelector('.o_blockUI'), 'The POS must be ready');
+                    const label = scenario.zero ? 'zero' : scenario.poisha ? 'poisha' : 'carry_forward';
+                    console.log(`strict_cash_capture_${label}_${stage}`);
+                    await new Promise((resolve) => setTimeout(resolve, 250));
+                }
+                const opening = document.querySelector('.opening-cash-control');
+                if (!opening.querySelector('.cash-input-sub-section input').readOnly) {
+                    throw new Error('Branch opening cash must still be read-only');
+                }
+                opening.querySelector('footer button').click();
+                await waitFor(() => !document.querySelector('.opening-cash-control'), 'Opening must complete');
+                document.querySelector('.menu-button').click();
+                const closeMenu = await waitFor(
+                    () => document.querySelector('.close-button a'), 'Closing menu must open'
+                );
+                closeMenu.click();
+                const popup = await waitFor(
+                    () => document.querySelector('.close-pos-popup'), 'Closing popup must open'
+                );
+                const confirm = popup.querySelector('footer button.highlight');
+                const hasMismatch = () => Boolean(popup.querySelector('.cash-shortage-alert'));
+                if (!popup.querySelector('.payment-methods-overview').textContent.includes(scenario.expected)) {
+                    throw new Error('The expected cash must match the carried-forward balance');
+                }
+                if (!scenario.zero) {
+                    await waitFor(() => hasMismatch() && confirm.disabled, 'Zero count must be blocked');
+                    await capture('blocked');
+                    const rows = Array.from(popup.querySelectorAll('.cash-denomination-table tbody tr'));
+                    const noteInput = (denomination) => rows.find(
+                        (row) => Number(row.cells[0].textContent) === denomination
+                    ).querySelector('input');
+                    const [firstDenomination, firstQuantity] = scenario.denominations[0];
+                    input(noteInput(firstDenomination), firstQuantity);
+                    await waitFor(
+                        () => confirm.disabled && hasMismatch(), 'Insufficient denominations must stay blocked'
+                    );
+                    for (const [index, [denomination, quantity]] of scenario.denominations.slice(1).entries()) {
+                        input(noteInput(denomination), quantity);
+                        if (!scenario.poisha && index === 0) {
+                            await waitFor(() => confirm.disabled && hasMismatch(), 'The 4,500 cash count must be blocked');
+                            await capture('shortage');
+                        }
+                    }
+                    if (scenario.poisha) {
+                        const poisha = popup.querySelector('.cash-denomination-table tfoot input');
+                        input(poisha, '0.50');
+                        await waitFor(() => confirm.disabled && hasMismatch(), 'One Poisha shortage must be blocked');
+                        await capture('one_poisha_short');
+                        input(poisha, scenario.poisha);
+                    }
+                    await waitFor(() => !confirm.disabled && !hasMismatch(), 'Exact denominations must allow closing');
+                    popup.querySelector('.payment-methods-overview .fa-money').click();
+                    const native = await waitFor(
+                        () => document.querySelector('.money-details'), 'Core Coins/Bills must open'
+                    );
+                    native.querySelector('footer .highlight').click();
+                    await waitFor(() => confirm.disabled && hasMismatch(), 'Coins/Bills cannot bypass matching');
+                    input(noteInput(firstDenomination), firstQuantity);
+                }
+                await waitFor(() => !confirm.disabled, 'The corrected cash count must allow closing');
+                await capture('exact');
+                input(popup.querySelector('.closing-notes'), 'Browser verified close');
+                window.addEventListener('beforeunload', () => console.log('test successful'), { once: true });
+                confirm.click();
+            })();
+            """.replace("__CLOSING_SCENARIO__", scenario),
+            ready="Boolean(document.querySelector('.opening-cash-control footer button'))",
+            login=self.overlapping.login,
+            timeout=90,
+        )
+        session.invalidate_recordset()
+        self.assertEqual(session.state, "closed")
+        self.assertEqual(session.cash_register_balance_end_real, amount)
+        self.assertEqual(session.closing_notes, "Browser verified close")
+
+    def test_browser_close_carries_4600_without_sales(self):
+        self._run_closing_browser(4600, [(1000, 4), (500, 1), (100, 1)])
+
+    def test_browser_close_decimal_and_poisha(self):
+        self._run_closing_browser(
+            4672.51, [(1000, 4), (500, 1), (100, 1), (50, 1), (20, 1), (2, 1)], "0.51",
+        )
+
+    def test_browser_close_zero_without_denominations(self):
+        self._run_closing_browser(0, [])
+
+    def test_javascript_strict_cash_closing(self):
+        session = self._new_session(self.manager)
+        session.set_cashbox_pos(0, None)
+        self.browser_js(
+            "/pos/ui/tests?mod=web&filter=POS%20Strict%20Cash%20Closing",
+            "", login=self.manager.login, timeout=120,
+        )
 
     def test_browser_branch_opening(self):
         self._close_previous(4672.51)

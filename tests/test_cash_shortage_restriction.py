@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Automated tests for POS cash shortage restriction for branch users."""
+"""Backend coverage for strict branch cash closing."""
 
 from random import randint
 
 from odoo import fields
-from odoo.exceptions import UserError
+from odoo.exceptions import AccessError, UserError
 from odoo.tests import TransactionCase, tagged
 
 
@@ -77,6 +77,14 @@ class TestPosCashShortageRestriction(TransactionCase):
             }
         )
         cls.admin_user = cls.env.ref("base.user_admin")
+        cls.branch_admin = cls.env["res.users"].create({
+            "name": "Branch Closing Administrator",
+            "login": "branch_closing_admin",
+            "groups_id": [(6, 0, [
+                cls.internal_user_group.id, cls.pos_manager_group.id,
+                cls.branch_admin_group.id, cls.env.ref("base.group_system").id,
+            ])],
+        })
 
     @classmethod
     def _new_cash_journal_pm(cls):
@@ -254,33 +262,33 @@ class TestPosCashShortageRestriction(TransactionCase):
         self.assertTrue(close_res.get("successful"))
         self.assertEqual(session.state, "closed")
 
-    def test_04_branch_user_excess_cash_preserves_existing_behavior(self):
-        """Excess cash (> expected) preserves existing behavior."""
+    def test_04_branch_user_excess_cash_blocks_closing(self):
         _journal, cash_pm = self._new_cash_journal_pm()
         config = self._make_config("Branch Excess Cash", cash_pm)
         session = self._open_session(config, opening_cash=0.0)
         self._create_order(session, 1695.02, cash_pm)
 
-        res = session.with_user(self.branch_user).post_closing_cash_details(1700.00)
-        self.assertTrue(res.get("successful"))
-        close_res = session.with_user(self.branch_user).close_session_from_ui()
-        self.assertTrue(close_res.get("successful"))
-        self.assertEqual(session.state, "closed")
+        with self.assertRaisesRegex(UserError, "Cash Balance Mismatch"):
+            session.with_user(self.branch_user).post_closing_cash_details(1700.00)
+        self.assertEqual(session.state, "opened")
+        self.assertFalse(session.move_id)
 
-    def test_05_admin_and_pos_manager_preserved_with_shortage(self):
-        """Admin and POS Manager can still close with cash shortage."""
-        for user in (self.admin_user, self.pos_manager_user):
+    def test_05_branch_managers_are_covered_and_non_branch_admin_is_exempt(self):
+        for user in (self.admin_user, self.pos_manager_user, self.branch_admin):
             with self.subTest(user=user.login):
                 _journal, cash_pm = self._new_cash_journal_pm()
                 config = self._make_config("Manager Close %s" % user.login, cash_pm)
                 session = self._open_session(config, opening_cash=0.0)
                 self._create_order(session, 1695.02, cash_pm)
 
-                res = session.with_user(user).post_closing_cash_details(1650.00)
-                self.assertTrue(res.get("successful"))
-                close_res = session.with_user(user).close_session_from_ui()
-                self.assertTrue(close_res.get("successful"))
-                self.assertEqual(session.state, "closed")
+                if user == self.admin_user:
+                    self.assertTrue(session.with_user(user).post_closing_cash_details(1650.00)["successful"])
+                    self.assertTrue(session.with_user(user).close_session_from_ui()["successful"])
+                    self.assertEqual(session.state, "closed")
+                else:
+                    with self.assertRaisesRegex(UserError, "Cash Balance Mismatch"):
+                        session.with_user(user).post_closing_cash_details(1650.00)
+                    self.assertEqual(session.state, "opened")
 
     def test_06_rpc_and_backend_bypass_attempts_blocked(self):
         """Direct RPC and backend closing methods block branch user with shortage."""
@@ -292,7 +300,7 @@ class TestPosCashShortageRestriction(TransactionCase):
         # close_session_from_ui without post_closing_cash_details (counted=0 < 1695.02)
         ui_res = session.with_user(self.branch_user).close_session_from_ui()
         self.assertFalse(ui_res.get("successful"))
-        self.assertIn("Insufficient Cash Amount", ui_res.get("message", ""))
+        self.assertIn("Cash Balance Mismatch", ui_res.get("message", ""))
         self.assertEqual(session.state, "opened")
 
         # Backend closing methods
@@ -307,6 +315,8 @@ class TestPosCashShortageRestriction(TransactionCase):
                     getattr(session.with_user(self.branch_user), method_name)()
                 self.assertNotEqual(session.state, "closed")
                 self.assertFalse(session.move_id)
+        with self.assertRaises(UserError):
+            session.with_user(self.branch_user).update_closing_control_state_session("Blocked")
 
     def test_07_multiple_branches_and_newly_created_shop(self):
         """Restriction applies to multiple branches and newly created POS shops."""
@@ -328,9 +338,170 @@ class TestPosCashShortageRestriction(TransactionCase):
         self.assertTrue(
             session.with_user(self.branch_user).get_cash_shortage_restriction_status()["restricted"]
         )
-        self.assertFalse(
+        self.assertTrue(
             session.with_user(self.pos_manager_user).get_cash_shortage_restriction_status()["restricted"]
         )
         self.assertFalse(
             session.with_user(self.admin_user).get_cash_shortage_restriction_status()["restricted"]
         )
+
+    def test_zero_sales_carried_forward_cash_and_retry(self):
+        _journal, cash_pm = self._new_cash_journal_pm()
+        config = self._make_config("Carry forward", cash_pm, show_denominations=True)
+        previous = self._open_session(config, opening_cash=4600)
+        self.assertTrue(previous.post_closing_cash_details(4600)["successful"])
+        self.assertTrue(previous.close_session_from_ui()["successful"])
+        session = self._open_session(config, opening_cash=4600).with_user(self.pos_manager_user)
+        self.assertEqual(
+            session._get_expected_cash_amount(), 4600,
+            (session.cash_register_balance_start, session.statement_line_ids.mapped("amount"),
+             session.sudo().statement_line_ids.mapped("amount")),
+        )
+        self.assertFalse(session.order_ids)
+        self.assertFalse(session.sudo().statement_line_ids)
+        self.assertEqual(session.get_closing_control_data()["default_cash_details"]["amount"], 4600)
+        for counted in (0, 4500, 4700):
+            with self.subTest(counted=counted), self.assertRaisesRegex(UserError, "Cash Balance Mismatch"):
+                session.close_session_with_cash(counted, "Rejected")
+            self.assertEqual(session.state, "opened")
+            self.assertFalse(session.move_id or session.closing_notes)
+        self.assertTrue(session.close_session_with_cash(4600, "Exact")["successful"])
+        self.assertTrue(session.close_session_with_cash(4700, "Replay")["successful"])
+        self.assertEqual(session.closing_notes, "Exact")
+        self.assertEqual(session.cash_register_balance_end_real, 4600)
+        self.assertFalse(session.sudo().statement_line_ids)
+
+    def test_decimal_count_and_evidence_must_match(self):
+        bdt = self.env.ref("base.BDT")
+        self.assertEqual(bdt.compare_amounts(4672.50, 4672.51), -1)
+        self.assertEqual(bdt.compare_amounts(4672.52, 4672.51), 1)
+        _journal, cash_pm = self._new_cash_journal_pm()
+        config = self._make_config("Decimal evidence", cash_pm, show_denominations=True)
+        session = self._open_session(config)
+        self._create_order(session, 4672.51, cash_pm)
+        session = session.with_user(self.branch_admin)
+        values = {
+            "poisha_amount": 0.50,
+            "line_ids": [
+                {"denomination": str(value), "note_qty": count}
+                for value, count in ((1000, 4), (500, 1), (100, 1), (50, 1), (20, 1), (2, 1))
+            ],
+        }
+        for counted in (4672.50, 4672.52):
+            with self.subTest(counted=counted), self.assertRaisesRegex(UserError, "Cash Balance Mismatch"):
+                session.close_session_with_cash(counted, "", denominations=values)
+        with self.assertRaisesRegex(UserError, "denominations and Poisha"), self.cr.savepoint():
+            session.close_session_with_cash(4672.51, "", denominations=values)
+        self.assertFalse(session.get_cash_denomination_data()["id"])
+        self.assertFalse(session.cash_register_balance_end_real)
+        self.assertFalse(session.move_id)
+        self.assertEqual(session.state, "opened")
+        values["poisha_amount"] = 0.51
+        self.assertTrue(session.close_session_with_cash(4672.51, "", denominations=values)["successful"])
+        self.assertEqual(session.cash_register_balance_end_real, 4672.51)
+        self.assertEqual(session.get_cash_denomination_data()["poisha_amount"], 0.51)
+
+    def test_zero_cash_with_bank_sales_requires_no_denominations(self):
+        _journal, cash_pm = self._new_cash_journal_pm()
+        config = self._make_config("Zero cash with bank sales", cash_pm | self.bank_pm, show_denominations=True)
+        session = self._open_session(config)
+        self._create_order(session, 500, self.bank_pm)
+        session = session.with_user(self.branch_user)
+        self.assertTrue(session.close_session_with_cash(0, "Bank payments")["successful"])
+        self.assertFalse(session.get_cash_denomination_data()["id"])
+        self.assertEqual(session.state, "closed")
+
+    def test_direct_orm_and_client_context_are_guarded(self):
+        _journal, cash_pm = self._new_cash_journal_pm()
+        config = self._make_config("Guarded close", cash_pm, show_denominations=True)
+        session = self._open_session(config, opening_cash=4600).with_user(self.pos_manager_user)
+        session = session.with_context(
+            pos_shortage_checked_in_post_cash=True,
+            _kio_closing_cash_operation="finalize",
+            expected_cash=0,
+        )
+        self.assertEqual(session._get_expected_cash_amount(), 4600)
+        self.assertFalse(session.cash_register_balance_end_real)
+        self.assertTrue(session._has_branch_cash_closing())
+        for vals in (
+            {"state": "closed"}, {"state": "closing_control"},
+            {"cash_register_balance_end_real": 4600},
+            {"state": "closed", "cash_register_balance_end_real": 4600},
+        ):
+            with self.subTest(vals=vals), self.assertRaises(AccessError):
+                session.write(vals)
+        self.assertEqual(session._get_expected_cash_amount(), 4600, "after attempted session writes")
+        with self.assertRaises(AccessError):
+            session.config_id.with_context(bypass_payment_method_ids_forbidden_change=True).write(
+                {"payment_method_ids": [(5, 0, 0)]}
+            )
+        self.assertEqual(session._get_expected_cash_amount(), 4600, "after attempted configuration write")
+        with self.assertRaises(AccessError):
+            session.env["pos.cash.denomination"].create({"pos_session_id": session.id})
+        self.assertEqual(session._get_expected_cash_amount(), 4600, "after attempted denomination create")
+        with self.assertRaisesRegex(UserError, "Cash Balance Mismatch"):
+            session._check_cash_shortage_restriction()
+        self.assertFalse(session.close_session_from_ui()["successful"])
+        self.assertEqual(session.state, "opened")
+
+    def test_zero_positive_and_negative_expected_keep_legacy_policy(self):
+        _journal, cash_pm = self._new_cash_journal_pm()
+        config = self._make_config("Legacy zero expected", cash_pm)
+        session = self._open_session(config).with_user(self.branch_user)
+        self.assertTrue(session.close_session_with_cash(0.01, "Legacy positive count")["successful"])
+        _journal, cash_pm = self._new_cash_journal_pm()
+        config = self._make_config("Legacy negative expected", cash_pm)
+        session = self._open_session(config)
+        session.try_cash_in_out("out", 10, "Cash out", {"translatedType": "Cash Out"})
+        session = session.with_user(self.branch_user)
+        self.assertEqual(session._get_expected_cash_amount(), -10)
+        with self.assertRaisesRegex(UserError, "Cash Balance Mismatch"):
+            session.post_closing_cash_details(-10.01)
+        self.assertTrue(session.close_session_with_cash(0, "Legacy closing")["successful"])
+
+    def test_rechecks_theoretical_cash_after_new_payment(self):
+        _journal, cash_pm = self._new_cash_journal_pm()
+        config = self._make_config("Payment after initial count", cash_pm)
+        session = self._open_session(config, opening_cash=4600)
+        branch_session = session.with_user(self.branch_user)
+        self.assertTrue(branch_session.post_closing_cash_details(4600)["successful"])
+        self._create_order(session, 0.01, cash_pm)
+        with self.assertRaisesRegex(UserError, "Cash Balance Mismatch"):
+            branch_session.update_closing_control_state_session("Old count")
+        self.assertFalse(branch_session.close_session_from_ui()["successful"])
+        self.assertEqual(session.state, "opened")
+        self.assertTrue(branch_session.close_session_with_cash(4600.01, "New count")["successful"])
+
+    def test_recovery_session_can_post_without_a_drawer_count(self):
+        _journal, cash_pm = self._new_cash_journal_pm()
+        config = self._make_config("Recovery with denominations", cash_pm, show_denominations=True)
+        previous = self._open_session(config)
+        previous.post_closing_cash_details(0)
+        self.assertTrue(previous.close_session_from_ui()["successful"])
+        rescue = self.env["pos.order"].with_user(self.branch_user)._get_valid_session({
+            "pos_session_id": previous.id, "name": "Delayed payment", "amount_total": 25,
+        })
+        self._create_order(rescue, 25, cash_pm)
+        self.assertTrue(rescue.rescue)
+        self.assertTrue(rescue.action_pos_session_closing_control())
+        self.assertEqual(rescue.state, "closed")
+        self.assertEqual(rescue.cash_register_balance_end_real, 25)
+
+    def test_payment_method_correction_rechecks_cash(self):
+        correction_group = self.env.ref(
+            "kio_pos_payment_method_correction.group_update_pos_payment_method",
+            raise_if_not_found=False,
+        )
+        if not correction_group:
+            self.skipTest("Payment Method Correction addon is not installed")
+        self.env.user.groups_id |= correction_group
+        _journal, cash_pm = self._new_cash_journal_pm()
+        config = self._make_config("Cash moved to bank", cash_pm | self.bank_pm, show_denominations=True)
+        session = self._open_session(config)
+        order = self._create_order(session, 25, cash_pm)
+        branch_session = session.with_user(self.pos_manager_user)
+        self.assertEqual(branch_session.get_closing_control_data()["default_cash_details"]["amount"], 25)
+        self.assertTrue(order.payment_ids.apply_payment_method_correction(self.bank_pm, "Paid by card"))
+        self.assertEqual(branch_session.get_closing_control_data()["default_cash_details"]["amount"], 0)
+        self.assertTrue(branch_session.close_session_with_cash(0, "Bank payment")["successful"])
+        self.assertFalse(branch_session.get_cash_denomination_data()["id"])

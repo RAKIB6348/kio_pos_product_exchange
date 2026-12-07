@@ -151,6 +151,9 @@ class PosOrder(models.Model):
 
     @api.model
     def _process_order(self, order, draft, existing_order):
+        session_id = (order.get("data") or {}).get("pos_session_id")
+        if session_id:
+            self.env["pos.session"].browse(session_id)._lock_cash_sessions(balances_changed=True)
         exchange_data = (order.get("data") or {}).get("exchange_data") or {}
         _logger.info(
             "POS exchange payload: draft=%s is_exchange_order=%s source_order_id=%s source_order_line_id=%s old_lines=%s replacement_lines=%s",

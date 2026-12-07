@@ -3,7 +3,21 @@
 from decimal import Decimal, InvalidOperation
 
 from odoo import api, fields, models, _
-from odoo.exceptions import ValidationError
+from odoo.exceptions import AccessError, ValidationError
+
+from .pos_session import (
+    BRANCH_INVENTORY_USER_GROUP,
+    _CLOSING_CASH_CONTEXT_KEY,
+    _SAVE_CLOSING_DENOMINATIONS,
+)
+
+
+def _check_denomination_update(env):
+    if (
+        env.context.get(_CLOSING_CASH_CONTEXT_KEY) is not _SAVE_CLOSING_DENOMINATIONS
+        and env.user.has_group(BRANCH_INVENTORY_USER_GROUP)
+    ):
+        raise AccessError(_("Record denominations through the POS closing workflow."))
 
 class PosCashDenomination(models.Model):
     _name = "pos.cash.denomination"
@@ -49,6 +63,9 @@ class PosCashDenomination(models.Model):
     _sql_constraints = [
         ("pos_session_unique", "unique(pos_session_id)", "A cash denomination record already exists for this POS session."),
     ]
+
+    def _has_counted_cash(self):
+        return bool(self.poisha_amount > 0 or any(self.line_ids.mapped("note_qty")))
 
     @api.constrains("total_amount", "pos_session_id")
     def _check_total_amount_does_not_exceed_cash_amount(self):
@@ -106,6 +123,7 @@ class PosCashDenomination(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list):
+        _check_denomination_update(self.env)
         for vals in vals_list:
             if not vals.get("name") or vals["name"].strip() in ("", "New"):
                 reference = self.env["ir.sequence"].next_by_code("pos.cash.denomination")
@@ -114,11 +132,32 @@ class PosCashDenomination(models.Model):
                 vals["name"] = reference
         return super().create(vals_list)
 
+    def write(self, vals):
+        _check_denomination_update(self.env)
+        return super().write(vals)
+
+    def unlink(self):
+        _check_denomination_update(self.env)
+        return super().unlink()
+
 
 class PosCashDenominationLine(models.Model):
     _name = "pos.cash.denomination.line"
     _description = "POS Cash Denomination Line"
     _order = "id"
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        _check_denomination_update(self.env)
+        return super().create(vals_list)
+
+    def write(self, vals):
+        _check_denomination_update(self.env)
+        return super().write(vals)
+
+    def unlink(self):
+        _check_denomination_update(self.env)
+        return super().unlink()
 
     denomination = fields.Selection(
         [

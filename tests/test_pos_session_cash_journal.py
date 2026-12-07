@@ -190,7 +190,8 @@ class TestPosSessionCashJournal(TransactionCase):
     def _create_denomination(self, session, lines, poisha_amount=0.0):
         """Create a denomination record; *lines* is [(value, qty), ...]."""
         notes_amount = sum(value * qty for value, qty in lines)
-        return self.env["pos.cash.denomination"].create(
+        # Seed evidence through the existing non-branch accounting access.
+        return self.env["pos.cash.denomination"].with_user(self.env.ref("base.user_admin")).sudo().create(
             {
                 "pos_session_id": session.id,
                 "pos_config_id": session.config_id.id,
@@ -549,8 +550,8 @@ class TestPosSessionCashJournal(TransactionCase):
         with self.assertRaises(UserError) as ctx:
             session._check_cash_denomination_requirement()
         self.assertIn("cannot exceed", str(ctx.exception))
-        result = session.post_closing_cash_details(1000.0)
-        self.assertFalse(result.get("successful", True))
+        with self.assertRaisesRegex(UserError, "cannot exceed"):
+            session.post_closing_cash_details(1000.0)
         self.assertEqual(session.state, "opened")
 
     # ------------------------------------------------------------------

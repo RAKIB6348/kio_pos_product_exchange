@@ -5,6 +5,8 @@ import { ErrorPopup } from "@point_of_sale/app/errors/popups/error_popup";
 import { patch } from "@web/core/utils/patch";
 import { _t } from "@web/core/l10n/translation";
 import { serializeDateTime } from "@web/core/l10n/dates";
+import { roundPrecision } from "@web/core/utils/numbers";
+import { parseFloat } from "@web/views/fields/parsers";
 
 const CASH_DENOMINATIONS = [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1];
 
@@ -13,13 +15,15 @@ patch(ClosePosPopup.prototype, {
         super.setup(...arguments);
         this.savedCashDenominationId = false;
         this.cashDenominationInputDirty = false;
-        this._cashShortageStatusPromise = this.loadCashShortageRestrictionStatus();
+        this.loadClosingCashPolicy();
         this.loadCashDenominationData();
     },
 
     getInitialState() {
         const state = super.getInitialState(...arguments);
-        state.isCashShortageRestricted = false;
+        state.closingCashPolicy = null;
+        state.closingCashPolicyError = false;
+        state.closingCashSubmitting = false;
         state.poishaAmount = "0.00";
         state.cashDenominations = CASH_DENOMINATIONS.map((value) => ({
             value,
@@ -28,71 +32,98 @@ patch(ClosePosPopup.prototype, {
         return state;
     },
 
-    async loadCashShortageRestrictionStatus() {
+    async loadClosingCashPolicy() {
+        if (!this.pos.config.cash_control) {
+            return;
+        }
+        this.state.closingCashPolicyError = false;
         try {
-            const result = await this.orm.call(
+            const policy = await this.orm.call(
                 "pos.session",
                 "get_cash_shortage_restriction_status",
                 [[this.pos.pos_session.id]]
             );
-            this.state.isCashShortageRestricted = Boolean(result?.restricted);
-        } catch (error) {
-            console.warn("Unable to load cash shortage restriction status", error);
-            this.state.isCashShortageRestricted = false;
+            if (typeof policy?.restricted !== "boolean" || (
+                policy.restricted && (!Number.isFinite(policy.expected) || !(policy.rounding > 0))
+            )) {
+                throw new Error("Invalid closing cash policy");
+            }
+            this.state.closingCashPolicy = policy;
+        } catch {
+            this.state.closingCashPolicy = null;
+            this.state.closingCashPolicyError = true;
         }
-    },
-
-    getCashShortageAmount() {
-        if (!this.pos.config.cash_control || !this.props.default_cash_details) {
-            return 0;
-        }
-        const diff = this.getDifference(this.props.default_cash_details.id);
-        if (Number.isNaN(diff)) {
-            return 0;
-        }
-        const round = (val) =>
-            typeof this.env.utils?.roundCurrency === "function"
-                ? this.env.utils.roundCurrency(val)
-                : Number(Number(val || 0).toFixed(2));
-        const roundedDiff = round(diff);
-        const isZero =
-            typeof this.env.utils?.floatIsZero === "function"
-                ? this.env.utils.floatIsZero(roundedDiff)
-                : Math.abs(roundedDiff) < 0.005;
-        if (isZero || roundedDiff >= 0) {
-            return 0;
-        }
-        return round(Math.abs(roundedDiff));
-    },
-
-    hasCashShortageRestriction() {
-        return Boolean(this.state.isCashShortageRestricted) && this.getCashShortageAmount() > 0;
-    },
-
-    canConfirm() {
-        return super.canConfirm(...arguments) && !this.hasCashShortageRestriction();
-    },
-
-    async confirm() {
-        await this._cashShortageStatusPromise;
-        if (this.hasCashShortageRestriction()) {
-            await this.popup.add(ErrorPopup, {
-                title: _t("Insufficient Cash Amount"),
-                body: _t(
-                    "You cannot close this session because the counted cash is less than the expected cash. Please enter the correct cash amount."
-                ),
-            });
-            return;
-        }
-        return super.confirm(...arguments);
     },
 
     getMaxCashAmount() {
         return (
+            this.state.closingCashPolicy?.expected ??
             this.props.default_cash_details?.amount ??
             this.props.default_cash_details?.payment_amount ??
             0
         );
+    },
+
+    getCountedCash() {
+        const input = this.state.payments[this.props.default_cash_details?.id]?.counted;
+        if (input === undefined || !this.env.utils.isValidFloat(input)) {
+            return NaN;
+        }
+        try {
+            return parseFloat(input);
+        } catch {
+            return NaN;
+        }
+    },
+
+    getDifference(paymentId) {
+        const policy = this.state.closingCashPolicy;
+        if (policy?.restricted && paymentId === this.props.default_cash_details?.id) {
+            const counted = this.getCountedCash();
+            return Number.isFinite(counted)
+                ? roundPrecision(counted, policy.rounding) - roundPrecision(policy.expected, policy.rounding)
+                : NaN;
+        }
+        return super.getDifference(...arguments);
+    },
+
+    hasCashBalanceMismatch() {
+        const policy = this.state.closingCashPolicy;
+        if (!policy?.restricted) {
+            return false;
+        }
+        const difference = this.getDifference(this.props.default_cash_details.id);
+        if (!Number.isFinite(difference)) {
+            return false;
+        }
+        return roundPrecision(policy.expected, policy.rounding) > 0
+            ? roundPrecision(difference, policy.rounding) !== 0
+            : policy.legacy_shortage && roundPrecision(difference, policy.rounding) < 0;
+    },
+
+    hasClosingDenominationMismatch() {
+        const policy = this.state.closingCashPolicy;
+        if (!policy?.restricted || roundPrecision(policy.expected, policy.rounding) <= 0) {
+            return false;
+        }
+        const counted = this.getCountedCash();
+        const total = this.getDenominationTotalAmount();
+        return Number.isFinite(counted) && (policy.denominations_required || this.hasValidCashDenomination())
+            && roundPrecision(counted, policy.rounding) !== roundPrecision(total, policy.rounding);
+    },
+
+    canConfirm() {
+        return super.canConfirm(...arguments) && !this.state.closingCashSubmitting
+            && (!this.pos.config.cash_control || (
+                this.state.closingCashPolicy && Number.isFinite(this.getCountedCash())
+            ))
+            && !this.hasCashBalanceMismatch() && !this.hasClosingDenominationMismatch();
+    },
+
+    async confirm() {
+        if (this.canConfirm()) {
+            return super.confirm(...arguments);
+        }
     },
 
     isDenominationTotalExceeded(total) {
@@ -252,69 +283,86 @@ patch(ClosePosPopup.prototype, {
         }
     },
 
-    async saveCashDenominationData() {
-        if (!this.pos.config.show_cash_denominations) {
-            return;
+    getCashDenominationValues() {
+        if (!this.pos.config.show_cash_denominations
+            || (!this.hasValidCashDenomination() && !this.savedCashDenominationId)) {
+            return null;
         }
-
-        if (this.isDenominationTotalExceeded()) {
-            throw new Error(
-                _t("Total cash denomination amount cannot exceed the cash amount.")
-            );
-        }
-
-        const denominations = this.state.cashDenominations.filter(
-            (d) => (d.quantity || 0) > 0
-        );
-
-        const poishaAmount = Number(this.state.poishaAmount) || 0;
-        if (!denominations.length && !poishaAmount && !this.savedCashDenominationId) {
-            return;
-        }
-
-        const totalNotes = denominations.reduce(
-            (total, d) => total + (Number(d.quantity) || 0),
-            0
-        );
-        const totalAmount = this.getDenominationTotalAmount();
-
-        const sessionId = this.pos.pos_session.id;
-        const userId = this.env.services.user.userId;
-
-        const lineIds = denominations.map((d) => {
-            return [0, 0, {
-                denomination: String(d.value),
-                note_qty: Number(d.quantity) || 0,
-                amount: this.getDenominationAmount(d),
-            }];
-        });
-
-        const values = {
-            pos_config_id: this.pos.config.id,
-            user_id: userId,
+        return {
             closing_date: serializeDateTime(luxon.DateTime.now()),
-            total_notes: totalNotes,
-            total_amount: totalAmount,
-            poisha_amount: poishaAmount,
-            line_ids: lineIds,
+            poisha_amount: Number(this.state.poishaAmount) || 0,
+            line_ids: this.state.cashDenominations
+                .filter((denomination) => Number(denomination.quantity) > 0)
+                .map((denomination) => [0, 0, {
+                    denomination: String(denomination.value),
+                    note_qty: Number(denomination.quantity),
+                }]),
         };
+    },
+
+    async saveCashDenominationData() {
+        const values = this.getCashDenominationValues();
+        if (!values) {
+            return;
+        }
         this.savedCashDenominationId = await this.orm.call(
-            "pos.session",
-            "save_cash_denomination_data",
-            [[sessionId], values]
+            "pos.session", "save_cash_denomination_data", [[this.pos.pos_session.id], values]
         );
     },
 
-    async closeSession() {
-        await this._cashShortageStatusPromise;
-        if (this.hasCashShortageRestriction()) {
-            await this.popup.add(ErrorPopup, {
-                title: _t("Insufficient Cash Amount"),
-                body: _t(
-                    "You cannot close this session because the counted cash is less than the expected cash. Please enter the correct cash amount."
-                ),
+    async closeBranchCashSession() {
+        if (!(await this.pos.push_orders_with_closing_popup())) {
+            return;
+        }
+        // Order sync may have changed the ledger. Keep the entered figures
+        // and use the freshly checked server amount for a retry.
+        await this.loadClosingCashPolicy();
+        if (!this.state.closingCashPolicy?.restricted
+            || this.hasCashBalanceMismatch() || this.hasClosingDenominationMismatch()) {
+            return;
+        }
+        const bankDifferences = this.props.other_payment_methods
+            .filter((payment) => payment.type === "bank")
+            .map((payment) => [payment.id, this.getDifference(payment.id)]);
+        let result;
+        try {
+            result = await this.orm.call("pos.session", "close_session_with_cash", [
+                this.pos.pos_session.id,
+                this.getCountedCash(),
+                this.state.notes,
+                bankDifferences,
+                this.getCashDenominationValues(),
+            ]);
+        } catch (error) {
+            await this.loadClosingCashPolicy();
+            await this.handleClosingError({
+                title: _t("Closing session error"),
+                message: error.data?.message || error.message,
             });
             return;
+        }
+        if (!result.successful) {
+            return this.handleClosingError(result);
+        }
+        this.customerDisplay?.update({ closeUI: true });
+        this.pos.redirectToBackend();
+    },
+
+    async closeSession() {
+        if (!this.canConfirm()) {
+            return;
+        }
+        this.state.closingCashSubmitting = true;
+        try {
+            return await this.closeSessionWithDenominations();
+        } finally {
+            this.state.closingCashSubmitting = false;
+        }
+    },
+
+    async closeSessionWithDenominations() {
+        if (this.state.closingCashPolicy?.restricted) {
+            return this.closeBranchCashSession();
         }
 
         if (!this.pos.config.show_cash_denominations) {

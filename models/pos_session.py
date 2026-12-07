@@ -2,9 +2,11 @@
 import logging
 from decimal import Decimal, InvalidOperation
 from email.utils import parseaddr
+from math import isfinite
 
-from odoo import api, models, _
+from odoo import api, fields, models, _
 from odoo.exceptions import AccessError, UserError
+from odoo.tools.misc import format_amount
 
 
 _logger = logging.getLogger(__name__)
@@ -14,6 +16,11 @@ _OPENING_CASH_CONTEXT_KEY = "_kio_opening_cash_operation"
 _INITIALIZE_OPENING_CASH = object()
 _CONFIRM_OPENING_CASH = object()
 _CREATE_RESCUE_SESSION = object()
+_CLOSING_CASH_CONTEXT_KEY = "_kio_closing_cash_operation"
+_RECORD_CLOSING_COUNT = object()
+_FINALIZE_CLOSING = object()
+_SAVE_CLOSING_DENOMINATIONS = object()
+_STORED_CLOSING_COUNT = object()
 CASH_DENOMINATION_REQUIRED_MESSAGE = _(
     "Please enter cash denomination details before closing the POS session."
 )
@@ -132,6 +139,7 @@ class PosSession(models.Model):
             not in (_INITIALIZE_OPENING_CASH, _CONFIRM_OPENING_CASH, _CREATE_RESCUE_SESSION)
             and self._is_opening_cash_restricted()
         ):
+            closing_operation = self.env.context.get(_CLOSING_CASH_CONTEXT_KEY)
             if {"cash_register_balance_start", "config_id", "user_id", "rescue"} & vals.keys():
                 raise AccessError(_("Opening cash and its session cannot be changed."))
             if "state" in vals and any(
@@ -141,9 +149,18 @@ class PosSession(models.Model):
             ):
                 raise AccessError(_("Use the normal point of sale session workflow."))
             if "cash_register_balance_end_real" in vals and any(
-                session.state in ("opening_control", "closed") for session in self
+                session.state in ("opening_control", "closed")
+                or (session._has_branch_cash_closing() and closing_operation is not _RECORD_CLOSING_COUNT)
+                for session in self
             ):
-                raise AccessError(_("Counted closing cash cannot be changed on this session."))
+                raise AccessError(_("Record counted cash through the POS closing workflow."))
+            if "state" in vals and closing_operation is not _FINALIZE_CLOSING and any(
+                session.state != vals["state"]
+                and session.state in ("opened", "closing_control")
+                and session._has_branch_cash_closing()
+                for session in self
+            ):
+                raise AccessError(_("Close the session through the POS closing workflow."))
         return super().write(vals)
 
     def set_cashbox_pos(self, cashbox_value, notes):
@@ -396,6 +413,11 @@ class PosSession(models.Model):
         ``super()`` — nothing is force-closed or bypassed here.
         """
         self.ensure_one()
+        if self._has_branch_cash_closing():
+            self._lock_branch_closing()
+            self._check_branch_closing_state()
+            self._check_cash_shortage_restriction(counted_cash)
+            self._check_cash_denomination_requirement(counted_cash)
         if self.config_id.cash_control:
             recovered, reason = self._recover_cash_journal()
             if not recovered:
@@ -409,12 +431,10 @@ class PosSession(models.Model):
                     "session": self.name,
                     "reason": CASH_JOURNAL_RECOVERY_REASONS.get(reason, reason),
                 })
-        self._check_cash_shortage_restriction(counted_cash=counted_cash)
-        return super(
-            PosSession, self.with_context(pos_shortage_checked_in_post_cash=True)
-        ).post_closing_cash_details(counted_cash)
+        session = self.with_context(**{_CLOSING_CASH_CONTEXT_KEY: _RECORD_CLOSING_COUNT})
+        return super(PosSession, session).post_closing_cash_details(counted_cash)
 
-    def _get_cash_denomination_requirement(self):
+    def _get_cash_denomination_requirement(self, counted_cash=_STORED_CLOSING_COUNT):
         """Return the denomination requirement from the session closing data.
 
         `_get_closed_orders()` and `amount_total` are intentionally the same
@@ -428,9 +448,15 @@ class PosSession(models.Model):
         required = bool(
             self.config_id.show_cash_denominations
             and is_branch_user
+            and not self.rescue
             and len(orders) > 0
             and self.currency_id.compare_amounts(total_amount, 0) > 0
         )
+        if required and self._has_branch_cash_closing():
+            if counted_cash is _STORED_CLOSING_COUNT:
+                counted_cash = self.cash_register_balance_end_real
+            if self.currency_id.is_zero(counted_cash) and self.currency_id.is_zero(self._get_expected_cash_amount()):
+                required = False
         return {
             "required": required,
             "total_orders": len(orders),
@@ -470,6 +496,9 @@ class PosSession(models.Model):
         self.check_access_rule("read")
         if not self.env.user.has_group("point_of_sale.group_pos_user"):
             raise UserError(_("You do not have access to cash denomination details."))
+        if self._has_branch_cash_closing():
+            self._lock_branch_closing()
+            self._lock_cash_sessions(balances_changed=True)
         if self.state not in ("opened", "closing_control"):
             raise UserError(_("Cash denomination details can only be saved while closing an open session."))
         if not self.config_id.show_cash_denominations:
@@ -492,12 +521,18 @@ class PosSession(models.Model):
         allowed_denominations = {"1000", "500", "200", "100", "50", "20", "10", "5", "2", "1"}
         for command in values.get("line_ids", []):
             line_vals = command[2] if isinstance(command, (list, tuple)) and len(command) > 2 else command
+            if not isinstance(line_vals, dict):
+                raise UserError(_("Invalid cash denomination."))
             denomination_value = str(line_vals.get("denomination", ""))
             if denomination_value not in allowed_denominations:
                 raise UserError(_("Invalid cash denomination."))
-            quantity = int(line_vals.get("note_qty", 0))
-            if quantity < 0:
-                raise UserError(_("Note Quantity cannot be negative."))
+            try:
+                quantity = Decimal(str(line_vals.get("note_qty", 0)))
+            except (InvalidOperation, TypeError, ValueError):
+                raise UserError(_("Note quantity must be a nonnegative whole number.")) from None
+            if not quantity.is_finite() or quantity < 0 or quantity != quantity.to_integral_value():
+                raise UserError(_("Note quantity must be a nonnegative whole number."))
+            quantity = int(quantity)
             note_total += quantity
             line_amount = Decimal(denomination_value) * quantity
             notes_amount += line_amount
@@ -507,13 +542,17 @@ class PosSession(models.Model):
                 "amount": float(line_amount),
             }))
         total_amount = notes_amount + poisha_amount
-        denomination_model = self.env["pos.cash.denomination"].sudo()
+        denomination_model = self.env["pos.cash.denomination"].sudo().with_context(
+            **{_CLOSING_CASH_CONTEXT_KEY: _SAVE_CLOSING_DENOMINATIONS}
+        )
         denomination = denomination_model.search([("pos_session_id", "=", self.id)], limit=1)
+        if not denomination and not total_amount:
+            return False
         vals = {
             "pos_session_id": self.id,
             "pos_config_id": self.config_id.id,
             "user_id": self.env.user.id,
-            "closing_date": values.get("closing_date"),
+            "closing_date": values.get("closing_date") or fields.Datetime.now(),
             "total_notes": note_total,
             "total_amount": float(total_amount),
             "poisha_amount": float(poisha_amount),
@@ -530,31 +569,58 @@ class PosSession(models.Model):
         denomination = self.env["pos.cash.denomination"].sudo().search(
             [("pos_session_id", "=", self.id)], limit=1
         )
-        return bool(
-            denomination.poisha_amount > 0
-            or denomination.line_ids.filtered(lambda line: line.note_qty > 0)
-        )
+        return denomination._has_counted_cash()
 
     def _get_expected_cash_amount(self):
         """Return the session's expected cash amount using fresh cash balance fields."""
         self.ensure_one()
-        self.invalidate_recordset([
+        session = self
+        if self._has_branch_cash_closing():
+            session = self.sudo(False)
+            session.check_access_rule("read")
+            session.config_id.check_access_rule("read")
+            session = session.with_context(**{_CLOSING_CASH_CONTEXT_KEY: _FINALIZE_CLOSING})
+        session.invalidate_recordset([
             "cash_register_total_entry_encoding",
             "cash_register_balance_end",
             "cash_register_difference",
+            "statement_line_ids",
         ])
-        return self.cash_register_balance_end
+        return session.cash_register_balance_end
 
-    def _check_cash_denomination_requirement(self):
+    @api.depends_context("uid", _CLOSING_CASH_CONTEXT_KEY)
+    def _compute_cash_balance(self):
+        if (
+            self.env.su
+            or self.env.context.get(_CLOSING_CASH_CONTEXT_KEY) is not _FINALIZE_CLOSING
+        ):
+            return super()._compute_cash_balance()
+
+        covered = self.filtered(lambda session: session._has_branch_cash_closing())
+        super(PosSession, self - covered)._compute_cash_balance()
+        if covered:
+            covered.check_access_rule("read")
+            covered.config_id.check_access_rule("read")
+            # Read only the core totals for each authorized drawer. Statement
+            # and cashier record rules still apply to normal document access.
+            # Use these same totals during finalization to avoid false gain/loss
+            # lines where the cashier cannot read one of the source records.
+            ledger = covered.sudo()
+            super(PosSession, ledger)._compute_cash_balance()
+            for session, source in zip(covered, ledger):
+                session.cash_register_total_entry_encoding = source.cash_register_total_entry_encoding
+                session.cash_register_balance_end = source.cash_register_balance_end
+                session.cash_register_difference = source.cash_register_difference
+
+    def _check_cash_denomination_requirement(self, counted_cash=_STORED_CLOSING_COUNT):
         for session in self:
-            if (
-                session._get_cash_denomination_requirement()["required"]
-                and not session._has_valid_cash_denomination()
-            ):
-                raise UserError(CASH_DENOMINATION_REQUIRED_MESSAGE)
+            required = session._get_cash_denomination_requirement(counted_cash)["required"]
             denomination = self.env["pos.cash.denomination"].sudo().search(
                 [("pos_session_id", "=", session.id)], limit=1
             )
+            has_count = denomination._has_counted_cash()
+            if required and not has_count:
+                raise UserError(CASH_DENOMINATION_REQUIRED_MESSAGE)
             if denomination:
                 cash_pms = session.payment_method_ids.filtered(
                     lambda pm: pm.type == "cash" or pm.is_cash_count
@@ -564,87 +630,201 @@ class PosSession(models.Model):
                     currency = session.currency_id or session.company_id.currency_id
                     if currency.compare_amounts(denomination.total_amount, expected_cash) > 0:
                         raise UserError(_("Total cash denomination amount cannot exceed the cash amount."))
+                    if (
+                        session._has_branch_cash_closing()
+                        and currency.compare_amounts(expected_cash, 0) > 0
+                        and (required or has_count)
+                    ):
+                        count = (
+                            session.cash_register_balance_end_real
+                            if counted_cash is _STORED_CLOSING_COUNT else counted_cash
+                        )
+                        evidence = sum(
+                            Decimal(line.denomination) * line.note_qty for line in denomination.line_ids
+                        ) + Decimal(str(denomination.poisha_amount))
+                        if (
+                            currency.compare_amounts(float(evidence), count)
+                            or currency.compare_amounts(float(evidence), denomination.total_amount)
+                        ):
+                            raise UserError(_("Cash denominations and Poisha must total the counted cash."))
 
-    def _is_cash_shortage_restricted_user(self):
+    def _has_branch_cash_closing(self):
+        self.ensure_one()
+        return (
+            self._is_opening_cash_restricted()
+            and not self.rescue
+            and self.config_id.cash_control
+            and bool(self.payment_method_ids.filtered("is_cash_count"))
+        )
+
+    def _uses_legacy_cash_shortage_check(self):
+        """Keep the existing policy at zero and negative expected cash."""
         user = self.env.user
         return bool(
-            user.has_group(BRANCH_INVENTORY_USER_GROUP)
-            and not user.has_group("point_of_sale.group_pos_manager")
+            not user.has_group("point_of_sale.group_pos_manager")
             and not user.has_group("base.group_system")
             and not user.has_group("kio_branch_inventory.group_branch_inventory_admin")
         )
 
     def get_cash_shortage_restriction_status(self):
-        """Return whether the current user is subject to cash shortage blocking."""
+        """Return the authenticated user's close policy and current expected cash."""
         self.ensure_one()
         self.check_access_rights("read")
         self.check_access_rule("read")
         if not self.env.user.has_group("point_of_sale.group_pos_user"):
             raise UserError(_("You do not have access to POS session closing."))
-        return {"restricted": self._is_cash_shortage_restricted_user()}
+        if not self._has_branch_cash_closing():
+            return {"restricted": False}
+        return {
+            "restricted": True,
+            "expected": self._get_expected_cash_amount(),
+            "rounding": self.currency_id.rounding,
+            "legacy_shortage": self._uses_legacy_cash_shortage_check(),
+            "denominations_required": self._get_cash_denomination_requirement()["required"],
+        }
 
-    def _check_cash_shortage_restriction(self, counted_cash=None):
+    def get_closing_control_data(self):
+        data = super().get_closing_control_data()
+        if self._has_branch_cash_closing() and data["default_cash_details"]:
+            # Keep core's document visibility for the breakdown and display
+            # the same authorized-drawer total as the closing validation.
+            data["default_cash_details"]["amount"] = self._get_expected_cash_amount()
+        return data
+
+    def _check_cash_shortage_restriction(self, counted_cash=_STORED_CLOSING_COUNT):
         for session in self:
-            if not session.config_id.cash_control:
+            if not session._has_branch_cash_closing():
                 continue
-            if not session._is_cash_shortage_restricted_user():
-                continue
-            if not session.payment_method_ids.filtered("is_cash_count"):
-                continue
-            session.invalidate_recordset([
-                "cash_register_total_entry_encoding",
-                "cash_register_balance_end",
-                "cash_register_difference",
-            ])
-            expected_cash = session.cash_register_balance_end
+            expected_cash = session._get_expected_cash_amount()
             actual_counted = (
                 session.cash_register_balance_end_real
-                if counted_cash is None
+                if counted_cash is _STORED_CLOSING_COUNT
                 else counted_cash
             )
+            if (
+                isinstance(actual_counted, bool)
+                or not isinstance(actual_counted, (int, float))
+                or not isfinite(actual_counted)
+            ):
+                raise UserError(_("Enter a valid counted cash amount."))
             currency = session.currency_id or session.company_id.currency_id
-            if currency.compare_amounts(actual_counted, expected_cash) < 0:
-                shortage = currency.round(expected_cash - actual_counted)
+            comparison = currency.compare_amounts(actual_counted, expected_cash)
+            positive_expected = currency.compare_amounts(expected_cash, 0) > 0
+            if (positive_expected and comparison) or (
+                not positive_expected and comparison < 0 and session._uses_legacy_cash_shortage_check()
+            ):
+                difference = currency.round(actual_counted) - currency.round(expected_cash)
                 raise UserError(_(
-                    "Insufficient Cash Amount\n\n"
-                    "You cannot close this session because the counted cash "
-                    "is less than the expected cash. Please enter the correct "
-                    "cash amount.\n\n"
-                    "Expected Cash: %(expected).2f %(currency)s\n"
-                    "Counted Cash: %(counted).2f %(currency)s\n"
-                    "Shortage Amount: %(shortage).2f %(currency)s"
+                    "Cash Balance Mismatch\n\n"
+                    "Counted cash must match the expected cash before closing the session.\n\n"
+                    "Expected Cash: %(expected)s\n"
+                    "Counted Cash: %(counted)s\n"
+                    "Difference: %(difference)s"
                 ) % {
-                    "expected": currency.round(expected_cash),
-                    "counted": currency.round(actual_counted),
-                    "shortage": shortage,
-                    "currency": currency.name or "",
+                    "expected": format_amount(session.env, expected_cash, currency),
+                    "counted": format_amount(session.env, actual_counted, currency),
+                    "difference": format_amount(session.env, difference, currency),
                 })
+
+    def _lock_branch_closing(self):
+        target = self.sudo(False)
+        target.check_access_rights("write")
+        target.check_access_rule("write")
+        target.config_id.check_access_rule("read")
+        self._lock_cash_sessions()
+
+    def _lock_cash_sessions(self, balances_changed=False):
+        if self:
+            # Lock in one order when a payment or movement affects several
+            # sessions. Touch the row for cash writers so repeatable-read
+            # closing transactions retry if their snapshot predates the cash.
+            self.env.cr.execute(
+                "SELECT id FROM pos_session WHERE id IN %s ORDER BY id FOR UPDATE",
+                [tuple(self.ids)],
+            )
+            if balances_changed:
+                self.env.cr.execute(
+                    "UPDATE pos_session SET write_date = write_date WHERE id IN %s AND state != 'closed'",
+                    [tuple(self.ids)],
+                )
+            self.invalidate_recordset(["state", "cash_register_balance_end_real"])
+
+    def _check_branch_closing_state(self):
+        if self.state not in ("opened", "closing_control"):
+            raise UserError(_("Only an open POS session can be closed."))
+
+    def close_session_with_cash(self, counted_cash, notes, bank_payment_method_diff_pairs=None, denominations=None):
+        """Validate and close branch cash sessions in one RPC transaction."""
+        self.ensure_one()
+        if not self._has_branch_cash_closing():
+            raise AccessError(_("Refresh the POS before closing this session."))
+        self._lock_branch_closing()
+        if self.state == "closed":
+            return {"successful": True}
+        self._check_branch_closing_state()
+        self._check_cash_shortage_restriction(counted_cash)
+        if denominations is not None:
+            self.save_cash_denomination_data(denominations)
+        result = self.post_closing_cash_details(counted_cash)
+        if not result["successful"]:
+            raise UserError(result["message"])
+        self.update_closing_control_state_session(notes)
+        result = self.close_session_from_ui(bank_payment_method_diff_pairs)
+        if not result["successful"] and not result.get("redirect"):
+            raise UserError(result["message"])
+        return result
+
+    def update_closing_control_state_session(self, notes):
+        if not self._has_branch_cash_closing():
+            return super().update_closing_control_state_session(notes)
+        self._lock_branch_closing()
+        self._check_branch_closing_state()
+        self._check_cash_shortage_restriction()
+        self._check_cash_denomination_requirement()
+        session = self.with_context(**{_CLOSING_CASH_CONTEXT_KEY: _FINALIZE_CLOSING})
+        return super(PosSession, session).update_closing_control_state_session(notes)
+
+    def close_session_from_ui(self, bank_payment_method_diff_pairs=None):
+        if self._has_branch_cash_closing():
+            self._lock_branch_closing()
+        return super().close_session_from_ui(bank_payment_method_diff_pairs)
 
     def _cannot_close_session(self, bank_payment_method_diffs=None):
         result = super()._cannot_close_session(bank_payment_method_diffs)
         if result:
             return result
         try:
-            self._check_cash_denomination_requirement()
-            if not self.env.context.get("pos_shortage_checked_in_post_cash"):
+            if self.env.context.get(_CLOSING_CASH_CONTEXT_KEY) is not _RECORD_CLOSING_COUNT:
                 self._check_cash_shortage_restriction()
+                self._check_cash_denomination_requirement()
+            elif not self._has_branch_cash_closing():
+                self._check_cash_denomination_requirement()
         except UserError as error:
             return {"successful": False, "message": error.args[0], "redirect": False}
 
     def action_pos_session_closing_control(self, balancing_account=False, amount_to_balance=0, bank_payment_method_diffs=None):
-        for session in self:
-            if not session.rescue:
-                session._check_cash_shortage_restriction()
-        return super().action_pos_session_closing_control(
+        branch_sessions = self.filtered(lambda session: session._has_branch_cash_closing())
+        if branch_sessions:
+            branch_sessions._lock_branch_closing()
+        for session in branch_sessions:
+            session._check_branch_closing_state()
+            session._check_cash_shortage_restriction()
+            session._check_cash_denomination_requirement()
+        sessions = self.with_context(**{_CLOSING_CASH_CONTEXT_KEY: _FINALIZE_CLOSING})
+        return super(PosSession, sessions).action_pos_session_closing_control(
             balancing_account, amount_to_balance, bank_payment_method_diffs
         )
 
     def _validate_session(self, balancing_account=False, amount_to_balance=0, bank_payment_method_diffs=None):
         # Keep this final server-side check for backend/RPC closing paths that
         # do not call close_session_from_ui().
+        if self._has_branch_cash_closing():
+            self._lock_branch_closing()
+            self._check_branch_closing_state()
+            self._check_cash_shortage_restriction()
         self._check_cash_denomination_requirement()
-        self._check_cash_shortage_restriction()
-        return super()._validate_session(
+        session = self.with_context(**{_CLOSING_CASH_CONTEXT_KEY: _FINALIZE_CLOSING})
+        return super(PosSession, session)._validate_session(
             balancing_account, amount_to_balance, bank_payment_method_diffs
         )
 

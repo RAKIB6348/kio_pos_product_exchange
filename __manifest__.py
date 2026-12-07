@@ -17,7 +17,7 @@ Key Features:
     'author': "Md Rakib Hasan",
     'website': "https://github.com/RAKIB6348/kio_pos_product_exchange",
     'category': 'Point of Sale',
-    'version': '17.0.1.2.2',
+    'version': '17.0.1.3.0',
     'license': 'LGPL-3',
     'depends': ['point_of_sale', 'kio_branch_inventory'],
     'data': [
@@ -42,6 +42,7 @@ Key Features:
             'kio_pos_product_exchange/static/src/js/exchange_order.js',
             'kio_pos_product_exchange/static/src/js/exchange_payment.js',
             'kio_pos_product_exchange/static/src/js/closing_cash_denominations.js',
+            'kio_pos_product_exchange/static/src/js/opening_cash_control.js',
             'kio_pos_product_exchange/static/src/js/product_information.js',
             'kio_pos_product_exchange/static/src/js/internal_product_visibility.js',
             'kio_pos_product_exchange/static/src/scss/product_information.scss',
@@ -55,6 +56,7 @@ Key Features:
         'point_of_sale.assets_qunit_tests': [
             'kio_pos_product_exchange/static/tests/unit/internal_product_visibility_tests.js',
             'kio_pos_product_exchange/static/tests/unit/cross_branch_search_visibility_tests.js',
+            'kio_pos_product_exchange/static/tests/unit/opening_cash_control_tests.js',
         ],
     },
     'installable': True,

@@ -38,7 +38,27 @@ The module does not replace or modify Odoo core files.
 - Rounding rule applied: amounts below 0.50 round down, and 0.50 or above round up.
 - Rejection and restore of previous valid quantity with validation warning on excessive cash entry.
 - Prevention of session closing when cash denomination total exceeds the cash amount.
+- Read-only opening cash for Branch Inventory Users on every POS configuration.
 - Existing accounting and payment amounts remain completely unchanged.
+
+## Opening Cash Control
+
+The Opening Cash Control popup shows the starting balance already prepared by
+Odoo for the session. A login with
+`kio_branch_inventory.group_branch_inventory_user` sees a read-only amount
+with no clear or opening denomination buttons. The user can enter an opening
+note and open the session as usual. This rule also applies if that login has
+POS Manager, Branch Inventory Admin, or Settings access. Changing the employee
+selected in the POS does not change the login's permission.
+
+The server uses the stored starting balance for restricted confirmations and
+rejects direct edits to that balance. Existing POS branch and company access
+rules still apply. Non-Branch Users retain the normal opening controls and
+accounting for opening adjustments. The feature uses the core carry-forward
+calculation and requires no per-shop settings.
+
+See [the opening cash test report](POS_OPENING_CASH_CONTROL_TEST_REPORT.md) for
+the isolated test results and deployment verification limits.
 
 ## Important limitations
 

@@ -5,6 +5,8 @@ import logging
 from odoo import _, api, fields, models
 from odoo.exceptions import ValidationError
 
+from .pos_session import _CREATE_RESCUE_SESSION, _OPENING_CASH_CONTEXT_KEY
+
 
 _logger = logging.getLogger(__name__)
 
@@ -23,6 +25,14 @@ class PosOrder(models.Model):
     exchange_record_id = fields.Many2one(
         "pos.exchange.record", string="Exchange Record", readonly=True, index=True
     )
+
+    def _get_valid_session(self, order):
+        # Offline orders may legitimately create a rescue session and set its
+        # starting balance in core. This context value cannot come from RPC.
+        if not self.env["pos.session"]._is_opening_cash_restricted():
+            return super()._get_valid_session(order)
+        orders = self.with_context(**{_OPENING_CASH_CONTEXT_KEY: _CREATE_RESCUE_SESSION})
+        return super(PosOrder, orders)._get_valid_session(order).with_context(self.env.context)
 
     @api.model
     def _find_exchange_adjustment_product(self):

@@ -4,12 +4,16 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parseaddr
 
 from odoo import api, models, _
-from odoo.exceptions import UserError
+from odoo.exceptions import AccessError, UserError
 
 
 _logger = logging.getLogger(__name__)
 
 BRANCH_INVENTORY_USER_GROUP = "kio_branch_inventory.group_branch_inventory_user"
+_OPENING_CASH_CONTEXT_KEY = "_kio_opening_cash_operation"
+_INITIALIZE_OPENING_CASH = object()
+_CONFIRM_OPENING_CASH = object()
+_CREATE_RESCUE_SESSION = object()
 CASH_DENOMINATION_REQUIRED_MESSAGE = _(
     "Please enter cash denomination details before closing the POS session."
 )
@@ -56,6 +60,115 @@ CASH_JOURNAL_RECOVERY_REASONS = {
 
 class PosSession(models.Model):
     _inherit = "pos.session"
+
+    def _is_opening_cash_restricted(self):
+        return self.env.user.has_group(BRANCH_INVENTORY_USER_GROUP)
+
+    def _get_pos_ui_pos_session(self, params):
+        data = super()._get_pos_ui_pos_session(params)
+        data["opening_cash_restricted"] = self._is_opening_cash_restricted()
+        return data
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        if (
+            not self._is_opening_cash_restricted()
+            or self.env.context.get(_OPENING_CASH_CONTEXT_KEY) is _CREATE_RESCUE_SESSION
+        ):
+            return super().create(vals_list)
+
+        clean_vals = []
+        for vals in vals_list:
+            config_id = vals.get("config_id") or self.env.context.get("default_config_id")
+            if config_id:
+                config = self.env["pos.config"].sudo(False).browse(config_id)
+                config.check_access_rights("read")
+                config.check_access_rule("read")
+            if (
+                {"cash_register_balance_start", "cash_register_balance_end_real"} & vals.keys()
+                or vals.get("rescue")
+                or vals.get("state", "opening_control") != "opening_control"
+                or vals.get("user_id", self.env.uid) != self.env.uid
+            ):
+                raise AccessError(_("Opening cash is set by the point of sale."))
+            clean_vals.append({
+                **vals,
+                "state": "opening_control",
+                "rescue": False,
+                "user_id": self.env.uid,
+            })
+
+        # Core's elevated create calls action_pos_session_open to seed the
+        # previous closing balance. Keep that calculation and ignore RPC defaults
+        # that could supply cash or bypass the normal session creation rules.
+        context = dict(self.env.context)
+        for key in (
+            "default_cash_register_balance_start",
+            "default_cash_register_balance_end_real",
+            "onboarding_creation",
+        ):
+            context.pop(key, None)
+        context[_OPENING_CASH_CONTEXT_KEY] = _INITIALIZE_OPENING_CASH
+        sessions = super(PosSession, self.with_context(context)).create(clean_vals)
+        return sessions.with_context(self.env.context)
+
+    def action_pos_session_open(self):
+        if (
+            self._is_opening_cash_restricted()
+            and self.env.context.get(_OPENING_CASH_CONTEXT_KEY)
+            not in (_INITIALIZE_OPENING_CASH, _CREATE_RESCUE_SESSION)
+        ):
+            raise AccessError(_("Open the session through Opening Cash Control."))
+        return super().action_pos_session_open()
+
+    def write(self, vals):
+        protected_fields = {
+            "cash_register_balance_start", "cash_register_balance_end_real",
+            "config_id", "user_id", "rescue", "state",
+        }
+        if (
+            protected_fields & vals.keys()
+            and self.env.context.get(_OPENING_CASH_CONTEXT_KEY)
+            not in (_INITIALIZE_OPENING_CASH, _CONFIRM_OPENING_CASH, _CREATE_RESCUE_SESSION)
+            and self._is_opening_cash_restricted()
+        ):
+            if {"cash_register_balance_start", "config_id", "user_id", "rescue"} & vals.keys():
+                raise AccessError(_("Opening cash and its session cannot be changed."))
+            if "state" in vals and any(
+                session.state != vals["state"]
+                and (session.state in ("opening_control", "closed") or vals["state"] == "opening_control")
+                for session in self
+            ):
+                raise AccessError(_("Use the normal point of sale session workflow."))
+            if "cash_register_balance_end_real" in vals and any(
+                session.state in ("opening_control", "closed") for session in self
+            ):
+                raise AccessError(_("Counted closing cash cannot be changed on this session."))
+        return super().write(vals)
+
+    def set_cashbox_pos(self, cashbox_value, notes):
+        if not self._is_opening_cash_restricted():
+            return super().set_cashbox_pos(cashbox_value, notes)
+
+        self.ensure_one()
+        self = self.sudo(False)
+        self.check_access_rights("write")
+        self.check_access_rule("write")
+        self.config_id.check_access_rights("read")
+        self.config_id.check_access_rule("read")
+
+        # Concurrent confirmations must observe the first committed opening.
+        self.env.cr.execute("SELECT id FROM pos_session WHERE id = %s FOR UPDATE", [self.id])
+        self.invalidate_recordset(["state", "cash_register_balance_start"])
+        if self.rescue or not self.config_id.cash_control:
+            raise UserError(_("This session does not require Opening Cash Control."))
+        if self.state == "opened":
+            return
+        if self.state != "opening_control":
+            raise UserError(_("This session is no longer awaiting Opening Cash Control."))
+
+        session = self.with_context(**{_OPENING_CASH_CONTEXT_KEY: _CONFIRM_OPENING_CASH})
+        return super(PosSession, session).set_cashbox_pos(self.cash_register_balance_start, notes)
 
     def load_pos_data(self):
         # The module data hook corrects this product during install/upgrade.

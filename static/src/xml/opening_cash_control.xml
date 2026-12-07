@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <t t-name="kio_pos_product_exchange.CashOpeningPopupRestriction"
+       t-inherit="point_of_sale.CashOpeningPopup" t-inherit-mode="extension">
+        <xpath expr="//div[hasclass('cash-input-sub-section')]/Input" position="before">
+            <input t-if="openingCashLocked" type="text" class="form-control"
+                   aria-label="Opening cash" readonly="readonly" t-att-value="state.openingCash"/>
+        </xpath>
+        <xpath expr="//div[hasclass('cash-input-sub-section')]/Input" position="attributes">
+            <attribute name="t-else">""</attribute>
+        </xpath>
+        <xpath expr="//div[@t-on-click='openDetailsPopup']" position="attributes">
+            <attribute name="t-if">!openingCashLocked</attribute>
+        </xpath>
+        <xpath expr="//footer/button[@t-on-click='confirm']" position="attributes">
+            <attribute name="t-att-disabled">openingCashLocked ? state.openingCashSubmitting : !env.utils.isValidFloat(state.openingCash)</attribute>
+        </xpath>
+    </t>
+</templates>

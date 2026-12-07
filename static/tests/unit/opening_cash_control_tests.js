@@ -29,7 +29,7 @@ QUnit.module("POS Opening Cash Control", () => {
             return response;
         });
         popup.props.close = ({ confirmed }) => {
-            assert.true(confirmed);
+            assert.strictEqual(confirmed, true);
             assert.step("close");
         };
         const first = popup.confirm();
@@ -47,7 +47,7 @@ QUnit.module("POS Opening Cash Control", () => {
             throw new Error("Opening failed");
         });
         await assert.rejects(popup.confirm(), /Opening failed/);
-        assert.false(popup.state.openingCashSubmitting);
+        assert.strictEqual(popup.state.openingCashSubmitting, false);
         assert.strictEqual(popup.state.notes, "Shift note");
         assert.strictEqual(popup.pos.pos_session.state, "opening_control");
         popup.orm.call = async () => {};

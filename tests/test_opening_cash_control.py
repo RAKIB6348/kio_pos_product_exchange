@@ -1,7 +1,7 @@
 import json
 
 from odoo import Command
-from odoo.exceptions import AccessError, UserError
+from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.tests import HttpCase, tagged
 from odoo.tests.common import new_test_user
 
@@ -104,10 +104,22 @@ class TestOpeningCashControl(HttpCase):
         self.shop.user_ids = self.branch
         previous = self._close_previous(4672.51)
         self.assertFalse(previous.with_user(self.branch).search([("id", "=", previous.id)]))
+        with self.assertRaises(AccessError):
+            previous.with_user(self.branch).set_cashbox_pos(0, "Other cashier's session")
         session = self._new_session(self.branch)
         self.assertEqual(session.cash_register_balance_start, 4672.51)
         session.set_cashbox_pos(123, "Cashier handoff")
         self._assert_opened(session, 4672.51, "Cashier handoff")
+
+    def test_cashless_session_opens_normally(self):
+        payment = self.env["pos.payment.method"].create({"name": "Opening Test Pay Later"})
+        shop = self.env["pos.config"].create({
+            "name": "No Cash",
+            "payment_method_ids": [Command.set(payment.ids)],
+        })
+        session = self._new_session(self.branch, shop)
+        self.assertFalse(shop.cash_control)
+        self.assertEqual(session.state, "opened")
 
     def test_direct_orm_and_context_defaults(self):
         previous = self._close_previous(4672.51)
@@ -129,6 +141,8 @@ class TestOpeningCashControl(HttpCase):
         self.assertEqual(session.user_id, self.overlapping)
         self.assertFalse(session.rescue)
         self.assertEqual(session.cash_register_balance_end_real, 0)
+        with self.assertRaises(ValidationError), self.cr.savepoint():
+            model.with_context(onboarding_creation=True).create({"config_id": self.shop.id})
         for vals in (
             {"cash_register_balance_start": 0},
             {"state": "opened", "opening_notes": "bypass"},
@@ -164,6 +178,20 @@ class TestOpeningCashControl(HttpCase):
         self.assertEqual(session.cash_register_balance_end_real, 4672.51)
         self.assertEqual(session.state, "closed")
 
+    def test_cash_moves_after_restricted_opening(self):
+        self.branch.groups_id |= self.env.ref("account.group_account_invoice")
+        self._close_previous(47.51)
+        session = self._new_session(self.branch)
+        session.set_cashbox_pos(0, "Cash movement test")
+        session.try_cash_in_out("in", 10.25, "Float added", {"translatedType": "Cash In"})
+        session.try_cash_in_out("out", 4.74, "Float withdrawn", {"translatedType": "Cash Out"})
+        self.assertCountEqual(session.sudo().statement_line_ids.mapped("amount"), [10.25, -4.74])
+        closing = session.get_closing_control_data()
+        self.assertAlmostEqual(closing["default_cash_details"]["amount"], 53.02, places=2)
+        self.assertTrue(session.post_closing_cash_details(53.02)["successful"])
+        self.assertTrue(session.close_session_from_ui()["successful"])
+        self.assertEqual(session.cash_register_balance_end_real, 53.02)
+
     def test_rescue_session_still_works(self):
         previous = self._close_previous(47.51)
         rescue = self.env["pos.order"].with_user(self.branch)._get_valid_session({
@@ -194,7 +222,7 @@ class TestOpeningCashControl(HttpCase):
         result = call("write", [[session.id], {"cash_register_balance_start": 2.99}])
         self.assertEqual(result["error"]["data"]["name"], "odoo.exceptions.AccessError")
         result = call("set_cashbox_pos", [[session.id], 2.99, "Authenticated note"])
-        self.assertIn("result", result, result)
+        self.assertNotIn("error", result, result)
         session.invalidate_recordset()
         self._assert_opened(session, 4672.51, "Authenticated note")
 
@@ -227,7 +255,7 @@ class TestOpeningCashControl(HttpCase):
                 }
             }, 50);
             """,
-            ready="document.querySelector('.opening-cash-control footer button')",
+            ready="Boolean(document.querySelector('.opening-cash-control footer button'))",
             login=self.overlapping.login,
             timeout=90,
         )
@@ -239,22 +267,36 @@ class TestOpeningCashControl(HttpCase):
         self.browser_js(
             f"/pos/ui?config_id={self.shop.id}",
             """
-            const popup = document.querySelector('.opening-cash-control');
-            const amount = popup.querySelector('.cash-input-sub-section input');
-            if (amount.readOnly || !popup.querySelector('.fa-times') || !popup.querySelector('.fa-money')) {
-                throw new Error('Non-branch opening cash controls should remain editable');
-            }
-            amount.value = '47.51';
-            amount.dispatchEvent(new Event('input', { bubbles: true }));
-            setTimeout(() => {
+            (async () => {
+                const popup = document.querySelector('.opening-cash-control');
+                const amount = popup.querySelector('.cash-input-sub-section input');
+                if (amount.readOnly || !popup.querySelector('.fa-times') || !popup.querySelector('.fa-money')) {
+                    throw new Error('Non-branch opening cash controls should remain editable');
+                }
+                amount.value = '47.51';
+                amount.dispatchEvent(new Event('input', { bubbles: true }));
+                await new Promise((resolve) => setTimeout(resolve, 100));
                 const notes = popup.querySelector('textarea');
                 notes.value = 'Manager opening note';
                 notes.dispatchEvent(new Event('input', { bubbles: true }));
-                popup.querySelector('footer button').click();
-                console.log('test successful');
-            }, 100);
+                const confirm = popup.querySelector('footer button');
+                if (confirm.disabled) {
+                    throw new Error('The adjusted opening amount should allow confirmation');
+                }
+                confirm.click();
+                for (let attempt = 0; attempt < 100; attempt++) {
+                    if (performance.getEntriesByType('resource').some(
+                        (entry) => entry.name.endsWith('/pos.session/set_cashbox_pos')
+                    )) {
+                        console.log('test successful');
+                        return;
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 50));
+                }
+                throw new Error('Opening confirmation RPC did not complete');
+            })();
             """,
-            ready="document.querySelector('.opening-cash-control footer button')",
+            ready="Boolean(document.querySelector('.opening-cash-control footer button'))",
             login=self.manager.login,
             timeout=90,
         )
@@ -262,6 +304,57 @@ class TestOpeningCashControl(HttpCase):
         self.assertEqual(session.state, "opened")
         self.assertEqual(session.cash_register_balance_start, 47.51)
         self.assertEqual(session.opening_notes, "Manager opening note")
+
+    def test_browser_employee_selection_does_not_grant_editing(self):
+        if "advanced_employee_ids" not in self.shop._fields:
+            self.skipTest("POS employee login is not installed")
+        employee = self.env["hr.employee"].create({
+            "name": "Opening Shift Manager",
+            "user_id": self.manager.id,
+        })
+        self.shop.write({
+            "module_pos_hr": True,
+            "advanced_employee_ids": [Command.set(employee.ids)],
+        })
+        session = self._new_session(self.branch)
+        self.browser_js(
+            f"/pos/ui?config_id={self.shop.id}",
+            """
+            (async () => {
+                async function waitFor(find) {
+                    for (let attempt = 0; attempt < 100; attempt++) {
+                        const result = find();
+                        if (result) {
+                            return result;
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 50));
+                    }
+                    throw new Error('Expected POS control did not appear');
+                }
+                document.querySelector('.select-cashier').click();
+                const selectManager = await waitFor(() =>
+                    Array.from(document.querySelectorAll('.selection-item'))
+                        .find((item) => item.textContent.includes('Opening Shift Manager'))
+                );
+                selectManager.click();
+                const amount = await waitFor(() =>
+                    document.querySelector('.opening-cash-control .cash-input-sub-section input')
+                );
+                if (!amount.readOnly || Number(amount.value) !== 0) {
+                    throw new Error('Opening cash must stay locked at zero after selecting a manager');
+                }
+                document.querySelector('.opening-cash-control footer button').click();
+                await waitFor(() => !document.querySelector('.opening-cash-control'));
+                console.log('test successful');
+            })();
+            """,
+            ready="Boolean(document.querySelector('.select-cashier'))",
+            login=self.branch.login,
+            timeout=90,
+        )
+        session.invalidate_recordset()
+        self.assertEqual(session.state, "opened")
+        self.assertEqual(session.cash_register_balance_start, 0)
 
     def test_javascript_opening_cash(self):
         session = self._new_session(self.manager)
